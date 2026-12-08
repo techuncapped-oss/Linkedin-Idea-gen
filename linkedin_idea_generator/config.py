@@ -19,6 +19,9 @@ class Settings:
     notion_token: str = field(default_factory=lambda: os.getenv("NOTION_TOKEN", ""))
     notion_parent_page_id: str = field(default_factory=lambda: os.getenv("NOTION_PARENT_PAGE_ID", ""))
     model: str = field(default_factory=lambda: os.getenv("CLAUDE_MODEL", "claude-opus-5-5"))
+    # QUALITY=fast (default): low Claude effort and fewer, shorter scrapes, so a run takes minutes and less credit.
+    # QUALITY=best: the full research and high effort.
+    fast: bool = field(default_factory=lambda: os.getenv("QUALITY", "fast").strip().lower() != "best")
 
 
 settings = Settings()

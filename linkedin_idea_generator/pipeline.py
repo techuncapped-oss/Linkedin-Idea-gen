@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, Optional
 from zoneinfo import ZoneInfo
 
 from linkedin_idea_generator import collect, ideas, niche, notion, pillars, profiles, sheets
+from linkedin_idea_generator.config import settings
 
 AUTO_DEFAULT = {"enabled": False, "weekday": 0, "time": "08:00"}
 WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
@@ -68,7 +69,7 @@ def write_drafts(slug: str, n: Dict[str, Any], folder: Path, mix: Dict[str, int]
     candidates = ideas.pick_candidates(posts, mix)
     if not any(candidates.values()):
         raise RuntimeError("No posts found. Check the searches in niche.json or try a longer time window.")
-    log(f"Writing {sum(mix.values())} LinkedIn drafts in {n['founder']['name'].split(' ')[0]}'s voice (about 3 minutes)…")
+    log(f"Writing {sum(mix.values())} LinkedIn drafts in {n['founder']['name'].split(' ')[0]}'s voice (about {'1 to 2' if settings.fast else '3'} minutes)…")
     result = ideas.generate(slug, n, candidates, mix)
     (folder / "ideas.json").write_text(ideas.dump(result))
     (folder / "ideas.md").write_text(ideas.to_markdown(n, result))

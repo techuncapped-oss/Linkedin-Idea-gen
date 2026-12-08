@@ -44,6 +44,8 @@ def structured(system: str, prompt: str, schema: Dict[str, Any], max_tokens: int
                images: Optional[List[Tuple[str, str]]] = None) -> Dict[str, Any]:
     """Ask Claude for JSON matching `schema`. Streams (long outputs) and retries refusals on a fallback model.
     images: optional (media_type, base64) pairs shown before the prompt."""
+    if settings.fast:
+        effort = "low"  # far less thinking, so much quicker; QUALITY=best restores each call's own effort
     content: Any = prompt
     if images:
         content = [{"type": "image", "source": {"type": "base64", "media_type": mt, "data": data}} for mt, data in images]

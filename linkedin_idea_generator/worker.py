@@ -19,13 +19,14 @@ from typing import Any, Callable, Dict, List, Optional
 import httpx
 
 from linkedin_idea_generator import apify, approvals, collect, niche, notion, pipeline, profiles, store
-from linkedin_idea_generator.config import DATA
+from linkedin_idea_generator.config import DATA, settings
 
 JOBS = DATA / "jobs"
 SYNC = DATA / "sync.json"
 VISUAL = DATA / "visual_job.json"
 SYNC_EVERY_S = 120
-APIFY_PARALLEL = 5  # scrapes running at once (Apify's free plan has limited memory)
+APIFY_PARALLEL = 8 if settings.fast else 5  # scrapes running at once (Apify's free plan has limited memory)
+WAIT_IN_TICK_S = 45  # while scrapes run, keep checking inside one request instead of waiting for the next
 LOCK_TTL_S = 330 if os.getenv("VERCEL") else 3600  # longer than a request may run, so a dead holder frees it
 HEAVY_START_S = 20  # a slow step (up to ~4 minutes) only starts this early in a tick
 LIGHT_BUDGET_S = 60
@@ -380,8 +381,11 @@ def tick() -> Dict[str, Any]:
         while True:
             result = _step(allow_heavy=time.time() - started < HEAVY_START_S)
             store.push()
+            if result == "wait" and time.time() - started < WAIT_IN_TICK_S:
+                time.sleep(5)
+                continue
             if result != "light" or time.time() - started > LIGHT_BUDGET_S:
                 break
     finally:
         store.release("worker", token)
-    return {"more": result in ("light", "heavy", "deferred"), "wait": result == "wait"}
+    return {"more": result in ("light", "heavy", "deferred", "wait"), "wait": result == "wait"}

@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from linkedin_idea_generator.apify import ApifyError, run_actor
+from linkedin_idea_generator.config import settings
 
 # How much each interaction counts: comments and shares signal more than a like.
 WEIGHTS = {"likes": 1, "comments": 3, "shares": 4}
@@ -39,6 +40,8 @@ def _int(v: Any) -> int:
 # posts by parse().
 
 def _call(group: str, key: str, run_input: Dict[str, Any], kind: str, label: str = "", timeout_s: int = 600, optional: bool = False) -> Dict[str, Any]:
+    if settings.fast:
+        timeout_s = min(timeout_s, 150)  # a run that times out still keeps what it scraped
     return {"group": group, "key": key, "input": run_input, "kind": kind, "label": label, "timeout_s": timeout_s, "optional": optional}
 
 
@@ -243,11 +246,12 @@ def plan(niche: Dict[str, Any], days: int = 7, only: Optional[set] = None) -> Di
     """Every scrape for the pillars' sources (only the pillars in `only`, when given), plus what finish() needs to tag
     each post with the pillar whose search found it."""
     srcs = [s for s in sources(niche) if not only or not s["pillar"] or s["pillar"] in only]
-    li = _first_seen(srcs, "linkedin_queries", 12)  # LinkedIn search is the costly scraper
-    xq = _first_seen(srcs, "x_queries", 5)
-    subs = _first_seen(srcs, "subreddits", 6)
-    nq = _first_seen(srcs, "news_queries", 5)
-    handles = [h for s in srcs for h in s.get("x_accounts", [])][:24]
+    fast = settings.fast  # fewer searches: quicker and cheaper
+    li = _first_seen(srcs, "linkedin_queries", 6 if fast else 12)  # LinkedIn search is the costly scraper
+    xq = _first_seen(srcs, "x_queries", 3 if fast else 5)
+    subs = _first_seen(srcs, "subreddits", 3 if fast else 6)
+    nq = _first_seen(srcs, "news_queries", 3 if fast else 5)
+    handles = [h for s in srcs for h in s.get("x_accounts", [])][:8 if fast else 24]
     calls = [linkedin_call(list(li), days=days)] + x_calls(list(xq), days=days) + x_account_calls(handles, days=days) + reddit_calls(list(subs), days=days)
     if nq:
         calls.append(news_call(list(nq), days=days))

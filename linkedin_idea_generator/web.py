@@ -393,7 +393,7 @@ async function drive() {
     let next = 60000;
     try {
       const t = await fetch('/api/tick', {method: 'POST'}).then(r => r.json());
-      next = t.busy ? 10000 : t.wait ? 15000 : t.more ? 1000 : 60000;
+      next = t.busy ? 5000 : t.more ? 1000 : 60000;
     } catch (e) { next = 20000; }
     await new Promise(r => { wake = r; setTimeout(r, next); });
     wake = null;
