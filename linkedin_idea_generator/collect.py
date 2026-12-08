@@ -290,21 +290,33 @@ def finish(plan_: Dict[str, Any], results: List[Any], log: Callable[[str], None]
     return score_outliers(posts, plan_["days"])
 
 
+MAX_RUNNING = 5  # Apify's free plan runs at most 5 scrapes at once
+
+
 def collect_until(plan_: Dict[str, Any], deadline: float, log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
     """Start every scrape at once and take what they found by the deadline; scrapes still going then are stopped
     and their posts so far are used."""
     calls = plan_["calls"]
     results: List[Any] = [None] * len(calls)
     runs: Dict[int, Dict[str, Any]] = {}
+    pending = list(range(len(calls)))
 
     def start(i: int) -> None:
         try:
             runs[i] = apify.start(calls[i]["key"], calls[i]["input"], calls[i]["timeout_s"])
         except ApifyError as e:
-            results[i] = e
+            if "concurrent" in str(e):
+                pending.append(i)  # Apify's limit on runs at once: start it when one finishes
+            else:
+                results[i] = e
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        list(pool.map(start, range(len(calls))))
+    def start_more() -> None:
+        free = MAX_RUNNING - sum(1 for i in runs if results[i] is None)
+        batch, pending[:] = pending[:max(0, free)], pending[max(0, free):]
+        with ThreadPoolExecutor(max_workers=MAX_RUNNING) as pool:
+            list(pool.map(start, batch))
+
+    start_more()
 
     def read(i: int, partial: bool) -> None:
         try:
@@ -321,10 +333,14 @@ def collect_until(plan_: Dict[str, Any], deadline: float, log: Callable[[str], N
                 continue  # Apify unreachable for a moment: ask again
             if apify.finished(runs[i]):
                 read(i, partial=False)
+        if pending:
+            start_more()
         waiting = [i for i in runs if results[i] is None]
-        if not waiting:
+        if not waiting and not pending:
             break
         if time.time() >= deadline:
+            for i in pending:
+                results[i] = ApifyError("not started in time")
             log(f"  {len(waiting)} slow search(es) stopped early to keep this quick")
             for i in waiting:
                 try:
