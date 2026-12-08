@@ -222,7 +222,8 @@ def status():
 
 @app.post("/api/sync")
 def sync_now():
-    worker.request_sync()
+    if not QUICK:
+        worker.request_sync()
     return {"ok": True}
 
 
@@ -376,8 +377,6 @@ a { color: var(--accent); }
       <span class="col">Scheduled</span><span class="arrow">→</span><span class="col">Published</span>
       <span class="muted small" style="margin-left:6px">· picture not right? → <span class="col app">Re-design</span></span>
     </div>
-    <p class="nowbox idle" id="quicknote" hidden>This online version makes the drafts. Pictures for Graphic and GIF cards, and
-      scheduling approved cards, are done by the app on your computer for now: open it and move the cards in Notion as below.</p>
     <div class="how">
       <div class="how-step"><div class="num">1</div><div><b>Pick a draft:</b> drag it from Idea to <b>In Progress</b>.
         <p>If it is a <b>Graphic</b> or <b>GIF</b> post, the app makes the picture in the brand style (2 to 4 minutes), adds it to the card and moves the card to Review.
@@ -389,14 +388,14 @@ a { color: var(--accent); }
     </div>
   </section>
 
-  <section class="card" id="syncsec">
+  <section class="card">
     <div class="section-head"><h2>What the app is doing</h2>
       <button id="syncbtn" type="button" class="btn ghost">Check Notion now</button></div>
     <div class="nowbox idle" id="nowbox">…</div>
     <details><summary>Recent activity</summary><ol class="steps" id="synclog"></ol></details>
   </section>
 
-  <section class="card" id="picsec">
+  <section class="card">
     <div class="section-head"><h2>Pictures</h2><span class="muted small">Newest first. Also on each card in Notion.</span></div>
     <div class="gallery" id="gallery"></div>
   </section>
@@ -425,20 +424,16 @@ async function loadStatus() {
   busy = !!s.active_job;
   if (s.pillars) $('splittext').textContent = s.pillars.map(p => p.share + '% ' + p.name).join(' · ');
   const box = $('people'); box.innerHTML = '';
-  if (s.quick) {
+  if (s.quick) {  // nothing is kept on the server: the people come from this browser
     QUICK = true;
-    ['syncsec', 'picsec'].forEach(id => $(id).hidden = true); $('quicknote').hidden = false;
-    const ppl = Object.values(savedPeople());
-    if (!ppl.length) box.append(el('p', {className: 'muted'}, 'No one yet. Use "Add a new person" below.'));
-    for (const p of ppl) box.append(quickCard(p));
-    $('add').open = !ppl.length; $('addbtn').disabled = running;
-    $('credit').textContent = s.credit ? `Apify credit left this month: $${s.credit.left.toFixed(2)} of $${Number(s.credit.limit).toFixed(2)}.` : '';
-    return;
+    s.profiles = Object.entries(savedPeople()).map(([h, p]) => ({slug: h, name: p.name, url: p.url, notion: p.notion, last_run: p.last_run,
+      auto: {enabled: false, weekday: 0, time: '08:00', error: '', next: null}, next_mix: {},
+      posting: {days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], time: '09:00', timezone: 'Asia/Kolkata'}}));
   }
   if (!s.profiles.length) box.append(el('p', {className: 'muted'}, 'No one added yet. Use "Add a new person" below.'));
   for (const p of s.profiles) box.append(personCard(p));
   $('add').open = !s.profiles.length;
-  $('addbtn').disabled = busy;
+  $('addbtn').disabled = busy || running;
   let c = s.credit ? `Apify credit left this month: $${s.credit.left.toFixed(2)} of $${Number(s.credit.limit).toFixed(2)}.` + (s.credit.left < 0.6 ? ' Not enough for another run.' : '') : '';
   if (!s.notion) c += ' Notion is not connected, so drafts are only saved on this computer.';
   const su = s.setup || {};
@@ -465,20 +460,6 @@ async function drive() {
     await new Promise(r => { wake = r; setTimeout(r, next); });
     wake = null;
   }
-}
-
-function quickCard(p) {
-  const card = el('div', {className: 'person'});
-  const top = el('div', {className: 'p-top'});
-  top.append(el('div', {className: 'avatar', ariaHidden: 'true'}, (p.name || '?').charAt(0).toUpperCase()));
-  const who = el('div', {className: 'grow'});
-  who.append(el('div', {className: 'p-name'}, p.name), el('div', {className: 'muted small'}, p.last_run ? 'Last drafts: ' + p.last_run : 'No drafts yet'));
-  top.append(who);
-  if (p.notion) top.append(el('a', {className: 'btn ghost', href: p.notion, target: '_blank', rel: 'noopener'}, 'Open Notion board ↗'));
-  const now = el('button', {className: 'btn accent', type: 'button', disabled: running}, 'Make drafts now');
-  now.onclick = () => runQuick(p.url);
-  top.append(now); card.append(top);
-  return card;
 }
 
 function showResult(j) {
@@ -552,7 +533,7 @@ function personCard(p) {
   left.append(sw, when);
   const save = async () => { await fetch(`/api/profiles/${p.slug}/auto`, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({enabled: cb.checked, weekday: Number(daySel.value)})}); loadStatus(); };
   cb.onchange = save; daySel.onchange = save;
-  const now = el('button', {className: 'btn accent', type: 'button', disabled: busy}, 'Make drafts now');
+  const now = el('button', {className: 'btn accent', type: 'button', disabled: busy || running}, 'Make drafts now');
   now.onclick = () => start(p.url);
   ctl.append(left, now); card.append(ctl);
 
@@ -591,7 +572,6 @@ function follow(id) {
 }
 
 async function loadSync() {
-  if (QUICK) return;
   const s = await fetch('/api/sync').then(r => r.json());
   const box = $('nowbox');
   if (s.running) { box.className = 'nowbox'; box.innerHTML = '<span class="spinner"></span>'; box.append(document.createTextNode(s.current || 'Looking at the Notion boards…')); }
@@ -603,7 +583,6 @@ async function loadSync() {
 }
 
 async function loadGallery() {
-  if (QUICK) return;
   const items = await fetch('/api/visuals').then(r => r.json());
   const g = $('gallery'); g.innerHTML = '';
   if (!items.length) { g.append(el('p', {className: 'muted', style: 'grid-column: 1 / -1; margin: 0'}, 'No pictures yet. Drag a Graphic or GIF draft to In Progress in Notion.')); return; }
