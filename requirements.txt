@@ -1,0 +1,10 @@
+anthropic
+httpx
+python-dotenv
+pydantic
+google-auth
+requests
+fastapi
+uvicorn
+playwright
+pillow
