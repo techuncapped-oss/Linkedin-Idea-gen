@@ -69,15 +69,24 @@ def run(url: str, days: int = 7, niche_in: Optional[Dict[str, Any]] = None, hist
             "notion": summary.get("notion"), "date": date.today().isoformat()}
 
 
-def sync(pictures_note: bool = False) -> Dict[str, Any]:
-    """The Notion check in one request, for every board under the parent page: Text Only cards in In Progress move to
-    Review and Approved cards get the next posting slot. Pictures need the person's brand files, which only the app on
-    your computer has, so cards waiting for one are only counted (pictures_note: say so in the log)."""
+def sync(pictures_note: bool = False, slug: str = "", name: str = "") -> Dict[str, Any]:
+    """The Notion check in one request, for every board under the parent page (or only one person's: slug or name):
+    Text Only cards in In Progress move to Review and Approved cards get the next posting slot. Pictures need the
+    person's brand files, which only the app on your computer has, so cards waiting for one are only counted
+    (pictures_note: say so in the log)."""
     tz = ZoneInfo(approvals.DEFAULT_SCHEDULE["timezone"])
     stamp = datetime.now(tz).strftime("%d %b %H:%M")
     log: List[str] = []
-    known = {(p.get("notion") or {}).get("page_id", "").replace("-", ""): p["slug"] for p in profiles.all_profiles()}
-    for name, ids in notion.all_workspaces():
+    people = profiles.all_profiles()
+    known = {(p.get("notion") or {}).get("page_id", "").replace("-", ""): p["slug"] for p in people}
+    one = next((p for p in people if slug and p["slug"] == slug and (p.get("notion") or {}).get("drafts_db")), None)
+    if one:  # one saved person: their board is known, no need to list every board
+        boards = [(one.get("name") or slug, one["notion"])]
+    else:
+        boards = [(n, ids) for n, ids in notion.all_workspaces() if not (slug or name) or n == name]
+    only_one = bool(slug or name)
+    slug_wanted = slug
+    for name, ids in boards:
         slug = known.get(ids["page_id"].replace("-", ""))
         temporary = not slug  # a board the app has no person for: checked, but not saved as a person
         if temporary:
@@ -90,6 +99,8 @@ def sync(pictures_note: bool = False) -> Dict[str, Any]:
             if waiting and pictures_note:
                 lines.append(f"{len(waiting)} card(s) waiting for a picture. Pictures are made by the app on your computer, "
                              "which has the brand files: open it and it picks them up.")
+            if only_one and not lines:
+                lines.append("Nothing to do: no Text Only cards in In Progress and nothing in Approved.")
         except Exception as e:  # keep checking the other boards
             from linkedin_idea_generator.worker import friendly
             lines.append(friendly(e))
@@ -98,6 +109,8 @@ def sync(pictures_note: bool = False) -> Dict[str, Any]:
             shutil.rmtree(profiles.folder(slug), ignore_errors=True)
         if lines:
             log = [f"{stamp} · {name}"] + lines + log
+    if only_one and not boards:
+        log = [f"{stamp} · {name or slug_wanted}", "No Notion board yet: click Make drafts now first."]
     return {"last": datetime.now(tz).isoformat(timespec="seconds"), "running": False, "log": log, "current": "", "every_minutes": 2}
 
 

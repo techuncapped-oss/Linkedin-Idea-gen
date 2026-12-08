@@ -235,10 +235,11 @@ def status():
 
 
 @app.post("/api/sync")
-def sync_now(manual: int = 0):
+def sync_now(manual: int = 0, slug: str = "", name: str = ""):
+    """Check Notion now (every board, or one person's: slug or name)."""
     if QUICK:  # nothing runs in the background here: check Notion now, in this request
         try:
-            return quick.sync(pictures_note=bool(manual))
+            return quick.sync(pictures_note=bool(manual), slug=slug, name=name)
         except Exception as e:
             traceback.print_exc()
             raise HTTPException(502, worker.friendly(e))
@@ -322,6 +323,7 @@ h1 { margin:0; font-size: 1.75rem; letter-spacing: -.015em; } h2 { margin: 0 0 4
 .p-top { display:flex; align-items:center; gap: 14px; flex-wrap: wrap; }
 .avatar { width: 44px; height: 44px; border-radius: 50%; background: var(--accent-soft); color: var(--accent); display:grid; place-items:center; font-weight: 700; font-size: 1.1rem; flex: none; }
 .p-name { font-weight: 700; font-size: 1.05rem; } .p-top .grow { flex: 1; min-width: 160px; }
+.p-acts { display:flex; flex-direction:column; gap: 8px; }
 .controls { display:flex; align-items:center; gap: 12px; flex-wrap: wrap; justify-content: space-between; padding: 12px 14px; background: var(--bg); border-radius: 12px; }
 .switch { display:flex; align-items:center; gap: 10px; cursor: pointer; user-select: none; }
 .switch input { position:absolute; opacity:0; width:1px; height:1px; }
@@ -555,7 +557,10 @@ function personCard(p) {
   cb.onchange = save; daySel.onchange = save;
   const now = el('button', {className: 'btn accent', type: 'button', disabled: busy || running}, 'Make drafts now');
   now.onclick = () => start(p.url);
-  ctl.append(left, now); card.append(ctl);
+  const chk = el('button', {className: 'btn ghost', type: 'button'}, 'Check Notion now');
+  chk.onclick = () => checkNotion(true, {slug: p.slug, name: p.name, btn: chk});
+  const acts = el('div', {className: 'p-acts'}); acts.append(now, chk);
+  ctl.append(left, acts); card.append(ctl);
 
   const line = el('div', {className: 'status-line muted'});
   if (p.auto.error) line.append(el('span', {className: 'err'}, 'Last automatic run failed: ' + p.auto.error + ' '));
@@ -594,20 +599,26 @@ function follow(id) {
 // Online there is no background work: the page checks Notion itself (button, and every 2 minutes while open).
 let syncing = false, quickSync = null;
 try { quickSync = JSON.parse(localStorage.getItem('lig-sync')); } catch (e) {}
-async function checkNotion(manual) {
+async function checkNotion(manual, who) {  // who: {slug, name, btn} to check one person's board
   if (syncing) return;
   syncing = true;
-  if (!QUICK) { await fetch('/api/sync', {method: 'POST'}); setTimeout(loadSync, 300); kick(); syncing = false; return; }
-  renderSync({running: true, current: 'Looking at the Notion boards…', log: (quickSync || {}).log || [], every_minutes: 2});
+  const label = who && who.btn ? who.btn.textContent : '';
+  if (who && who.btn) { who.btn.disabled = true; who.btn.textContent = 'Checking…'; }
+  const done = () => { syncing = false; if (who && who.btn) { who.btn.disabled = false; who.btn.textContent = label; } };
+  const q = new URLSearchParams(manual ? {manual: 1} : {});
+  if (who) { q.set('slug', who.slug || ''); q.set('name', who.name || ''); }
+  if (!QUICK) { await fetch('/api/sync?' + q, {method: 'POST'}); setTimeout(loadSync, 300); kick(); done(); return; }
+  renderSync({running: true, current: who ? 'Looking at ' + who.name + "'s Notion board…" : 'Looking at the Notion boards…', log: (quickSync || {}).log || [], every_minutes: 2});
   try {
-    const r = await fetch('/api/sync' + (manual ? '?manual=1' : ''), {method: 'POST'});
+    const r = await fetch('/api/sync?' + q, {method: 'POST'});
     const s = await r.json();
     if (r.ok) quickSync = {...s, log: s.log.concat((quickSync || {}).log || []).slice(0, 80)};
     else quickSync = {...(quickSync || {log: []}), log: [new Date().toLocaleTimeString() + ' · ' + (s.detail || 'Could not reach Notion')].concat((quickSync || {}).log || []).slice(0, 80)};
     try { localStorage.setItem('lig-sync', JSON.stringify(quickSync)); } catch (e) {}
   } catch (e) {}
-  syncing = false;
+  done();
   loadSync();
+  if (who) $('nowbox').scrollIntoView({behavior: 'smooth', block: 'center'});
 }
 
 async function loadSync() {
