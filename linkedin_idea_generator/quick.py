@@ -11,10 +11,11 @@ Vercel's 5-minute limit: slow searches are stopped early and the inspiration row
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date
-from typing import Any, Callable, Dict, Optional
+from datetime import date, datetime
+from typing import Any, Callable, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
-from linkedin_idea_generator import collect, niche, notion, pillars, pipeline, profiles
+from linkedin_idea_generator import approvals, collect, niche, notion, pillars, pipeline, profiles
 from linkedin_idea_generator.apify import run_actor
 from linkedin_idea_generator.config import settings
 
@@ -64,3 +65,28 @@ def run(url: str, days: int = 7, niche_in: Optional[Dict[str, Any]] = None, hist
     return {"name": name, "url": profiles.normalise_url(url), "niche": n, "history": new_history,
             "ideas": [{"title": i["title"], "format": i["format"], "pillar": i["pillar"], "hook": (i["hooks"] or [""])[0]} for i in result["ideas"]],
             "notion": summary.get("notion"), "date": date.today().isoformat()}
+
+
+def sync(pictures_note: bool = False) -> Dict[str, Any]:
+    """The Notion check in one request, for every board under the parent page: Text Only cards in In Progress move to
+    Review and Approved cards get the next posting slot. Pictures need the person's brand files, which only the app on
+    your computer has, so cards waiting for one are only counted (pictures_note: say so in the log)."""
+    tz = ZoneInfo(approvals.DEFAULT_SCHEDULE["timezone"])
+    stamp = datetime.now(tz).strftime("%d %b %H:%M")
+    log: List[str] = []
+    for name, ids in notion.all_workspaces():
+        slug = profiles._slug(name)
+        profiles.folder(slug).mkdir(parents=True, exist_ok=True)
+        profiles.save({"slug": slug, "name": name, "linkedin_url": "", "notion": {**ids, "schema_version": approvals.SCHEMA_VERSION}})
+        lines: List[str] = []
+        try:
+            _, waiting = approvals.scan(slug, lines.append)
+            if waiting and pictures_note:
+                lines.append(f"{len(waiting)} card(s) waiting for a picture. Pictures are made by the app on your computer, "
+                             "which has the brand files: open it and it picks them up.")
+        except Exception as e:  # keep checking the other boards
+            from linkedin_idea_generator.worker import friendly
+            lines.append(friendly(e))
+        if lines:
+            log = [f"{stamp} · {name}"] + lines + log
+    return {"last": datetime.now(tz).isoformat(timespec="seconds"), "running": False, "log": log, "current": "", "every_minutes": 2}

@@ -221,9 +221,14 @@ def status():
 
 
 @app.post("/api/sync")
-def sync_now():
-    if not QUICK:
-        worker.request_sync()
+def sync_now(manual: int = 0):
+    if QUICK:  # nothing runs in the background here: check Notion now, in this request
+        try:
+            return quick.sync(pictures_note=bool(manual))
+        except Exception as e:
+            traceback.print_exc()
+            raise HTTPException(502, worker.friendly(e))
+    worker.request_sync()
     return {"ok": True}
 
 
@@ -425,6 +430,7 @@ async function loadStatus() {
   if (s.pillars) $('splittext').textContent = s.pillars.map(p => p.share + '% ' + p.name).join(' · ');
   const box = $('people'); box.innerHTML = '';
   if (s.quick) {  // nothing is kept on the server: the people come from this browser
+    if (!QUICK && !running) setTimeout(() => checkNotion(false), 500);  // first look when the page opens
     QUICK = true;
     s.profiles = Object.entries(savedPeople()).map(([h, p]) => ({slug: h, name: p.name, url: p.url, notion: p.notion, last_run: p.last_run,
       auto: {enabled: false, weekday: 0, time: '08:00', error: '', next: null}, next_mix: {},
@@ -571,8 +577,31 @@ function follow(id) {
   }, 3000);
 }
 
+// Online there is no background work: the page checks Notion itself (button, and every 2 minutes while open).
+let syncing = false, quickSync = null;
+try { quickSync = JSON.parse(localStorage.getItem('lig-sync')); } catch (e) {}
+async function checkNotion(manual) {
+  if (syncing) return;
+  syncing = true;
+  if (!QUICK) { await fetch('/api/sync', {method: 'POST'}); setTimeout(loadSync, 300); kick(); syncing = false; return; }
+  renderSync({running: true, current: 'Looking at the Notion boards…', log: (quickSync || {}).log || [], every_minutes: 2});
+  try {
+    const r = await fetch('/api/sync' + (manual ? '?manual=1' : ''), {method: 'POST'});
+    const s = await r.json();
+    if (r.ok) quickSync = {...s, log: s.log.concat((quickSync || {}).log || []).slice(0, 80)};
+    else quickSync = {...(quickSync || {log: []}), log: [new Date().toLocaleTimeString() + ' · ' + (s.detail || 'Could not reach Notion')].concat((quickSync || {}).log || []).slice(0, 80)};
+    try { localStorage.setItem('lig-sync', JSON.stringify(quickSync)); } catch (e) {}
+  } catch (e) {}
+  syncing = false;
+  loadSync();
+}
+
 async function loadSync() {
-  const s = await fetch('/api/sync').then(r => r.json());
+  if (QUICK) { if (!syncing) renderSync(quickSync || {last: null, running: false, log: [], current: '', every_minutes: 2}); return; }
+  renderSync(await fetch('/api/sync').then(r => r.json()));
+}
+
+function renderSync(s) {
   const box = $('nowbox');
   if (s.running) { box.className = 'nowbox'; box.innerHTML = '<span class="spinner"></span>'; box.append(document.createTextNode(s.current || 'Looking at the Notion boards…')); }
   else { box.className = 'nowbox idle'; box.textContent = 'Waiting. It looks at Notion every ' + s.every_minutes + ' minutes' + (s.last ? ' (last look ' + s.last.slice(11, 16) + ')' : '') + '. Moved a card just now? Click "Check Notion now".'; }
@@ -604,7 +633,8 @@ $('addbtn').onclick = () => { const url = $('url').value.trim();
   if (!/linkedin\.com\/in\//i.test(url)) { $('adderr').textContent = 'Paste a LinkedIn profile link, like https://www.linkedin.com/in/their-name/'; $('adderr').hidden = false; return; }
   start(url); };
 $('url').addEventListener('keydown', e => { if (e.key === 'Enter') $('addbtn').click(); });
-$('syncbtn').onclick = async () => { await fetch('/api/sync', {method: 'POST'}); setTimeout(loadSync, 300); kick(); };
+$('syncbtn').onclick = () => checkNotion(true);
+setInterval(() => { if (QUICK && !running) checkNotion(false); }, 120000);
 setInterval(loadSync, 10000); loadSync();
 setInterval(loadGallery, 30000); loadGallery();
 setInterval(() => { if (!polling) loadStatus(); }, 30000); loadStatus();

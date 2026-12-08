@@ -264,10 +264,42 @@ def idea_blocks(idea: Dict[str, Any]) -> List[dict]:
     return blocks
 
 
+WORKSPACE_SUFFIX = " · Content Engine"
+
+
+def _workspace_ids(page_id: str, page_url: str = "") -> Dict[str, Any]:
+    """The Drafts and Inspiration databases on a person's board page, or {} if it doesn't have both."""
+    dbs = {}
+    for b in _req("GET", f"/blocks/{page_id}/children", params={"page_size": 100}).get("results", []):
+        if b["type"] == "child_database":
+            dbs[b["child_database"]["title"]] = b["id"]
+    if not (dbs.get("Drafts") and dbs.get("Inspiration")):
+        return {}
+    return {"page_id": page_id, "page_url": page_url or f"https://www.notion.so/{page_id.replace('-', '')}",
+            "drafts_db": dbs["Drafts"], "inspiration_db": dbs["Inspiration"]}
+
+
+def all_workspaces() -> List[tuple]:
+    """(name, ids) for every "<name> · Content Engine" board under the parent page."""
+    parent, out, cursor = _page_id(settings.notion_parent_page_id), [], None
+    while True:
+        params = {"page_size": 100, **({"start_cursor": cursor} if cursor else {})}
+        r = _req("GET", f"/blocks/{parent}/children", params=params)
+        for b in r.get("results", []):
+            title = b.get("child_page", {}).get("title", "") if b["type"] == "child_page" else ""
+            if title.endswith(WORKSPACE_SUFFIX):
+                ids = _workspace_ids(b["id"])
+                if ids:
+                    out.append((title[:-len(WORKSPACE_SUFFIX)], ids))
+        if not r.get("has_more"):
+            return out
+        cursor = r["next_cursor"]
+
+
 def find_workspace(name: str) -> Dict[str, Any]:
     """The ids of an existing "<name> · Content Engine" board under the parent page, found through Notion search,
     or {} if there is none. Lets the app work without keeping anything itself."""
-    title = f"{name} · Content Engine"
+    title = f"{name}{WORKSPACE_SUFFIX}"
     parent = _page_id(settings.notion_parent_page_id)
     found = _req("POST", "/search", {"query": title, "filter": {"property": "object", "value": "page"}, "page_size": 20})
     for page in found.get("results", []):
@@ -276,12 +308,9 @@ def find_workspace(name: str) -> Dict[str, Any]:
             continue
         if (page.get("parent") or {}).get("page_id", "").replace("-", "") != parent or page.get("archived") or page.get("in_trash"):
             continue
-        dbs = {}
-        for b in _req("GET", f"/blocks/{page['id']}/children", params={"page_size": 100}).get("results", []):
-            if b["type"] == "child_database":
-                dbs[b["child_database"]["title"]] = b["id"]
-        if dbs.get("Drafts") and dbs.get("Inspiration"):
-            return {"page_id": page["id"], "page_url": page.get("url", ""), "drafts_db": dbs["Drafts"], "inspiration_db": dbs["Inspiration"]}
+        ids = _workspace_ids(page["id"], page.get("url", ""))
+        if ids:
+            return ids
     return {}
 
 
