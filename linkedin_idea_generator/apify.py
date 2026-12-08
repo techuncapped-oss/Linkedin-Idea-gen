@@ -21,22 +21,41 @@ class ApifyError(RuntimeError):
     pass
 
 
-def run_actor(key: str, run_input: Dict[str, Any], timeout_s: int = 600, max_items: int = 500) -> List[Dict[str, Any]]:
-    """Start the actor, wait for it to finish (up to timeout_s), return up to max_items dataset items."""
+def start(key: str, run_input: Dict[str, Any], timeout_s: int = 600) -> Dict[str, Any]:
+    """Start the actor and return its run (it stops itself after timeout_s)."""
     if not settings.apify_token:
         raise ApifyError("APIFY_TOKEN is not set in .env")
-    actor = ACTORS[key].replace("/", "~")
-    params = {"token": settings.apify_token}
-    with httpx.Client(timeout=90) as http:
-        r = http.post(f"{API}/acts/{actor}/runs", params={**params, "timeout": timeout_s}, json=run_input)
-        if r.status_code >= 400:
-            raise ApifyError(f"{ACTORS[key]} could not start ({r.status_code}): {r.text[:300]}")
-        run = r.json()["data"]
-        deadline = time.time() + timeout_s + 60
-        while run["status"] in ("READY", "RUNNING") and time.time() < deadline:
-            run = http.get(f"{API}/actor-runs/{run['id']}", params={**params, "waitForFinish": 60}).json()["data"]
-        if run["status"] not in ("SUCCEEDED", "TIMED-OUT"):
-            raise ApifyError(f"{ACTORS[key]} run {run['id']} ended with status {run['status']}")
-        # A timed-out run still keeps what it scraped; use it.
-        items = http.get(f"{API}/datasets/{run['defaultDatasetId']}/items", params={**params, "clean": "true", "limit": max_items}).json()
-    return items if isinstance(items, list) else []
+    r = httpx.post(f"{API}/acts/{ACTORS[key].replace('/', '~')}/runs", params={"token": settings.apify_token, "timeout": timeout_s},
+                   json=run_input, timeout=90)
+    if r.status_code >= 400:
+        raise ApifyError(f"{ACTORS[key]} could not start ({r.status_code}): {r.text[:300]}")
+    return r.json()["data"]
+
+
+def check(run_id: str, wait_s: int = 0) -> Dict[str, Any]:
+    """The run's current state, waiting up to wait_s seconds for it to finish."""
+    return httpx.get(f"{API}/actor-runs/{run_id}", params={"token": settings.apify_token, "waitForFinish": wait_s},
+                     timeout=wait_s + 60).json()["data"]
+
+
+def finished(run: Dict[str, Any]) -> bool:
+    return run["status"] not in ("READY", "RUNNING")
+
+
+def items(key: str, run: Dict[str, Any], max_items: int = 500) -> List[Dict[str, Any]]:
+    """A finished run's dataset items."""
+    if run["status"] not in ("SUCCEEDED", "TIMED-OUT"):
+        raise ApifyError(f"{ACTORS[key]} run {run['id']} ended with status {run['status']}")
+    # A timed-out run still keeps what it scraped; use it.
+    out = httpx.get(f"{API}/datasets/{run['defaultDatasetId']}/items", params={"token": settings.apify_token, "clean": "true", "limit": max_items},
+                    timeout=90).json()
+    return out if isinstance(out, list) else []
+
+
+def run_actor(key: str, run_input: Dict[str, Any], timeout_s: int = 600, max_items: int = 500) -> List[Dict[str, Any]]:
+    """Start the actor, wait for it to finish (up to timeout_s), return up to max_items dataset items."""
+    run = start(key, run_input, timeout_s)
+    deadline = time.time() + timeout_s + 60
+    while not finished(run) and time.time() < deadline:
+        run = check(run["id"], wait_s=60)
+    return items(key, run, max_items)

@@ -1,8 +1,11 @@
 """One full run for a profile: niche → this run's pillar split → collect per pillar → LinkedIn drafts → Notion (+ Sheets)
 → local copy. Also the weekly Auto schedule: when a profile's Auto is on, a run starts once a week by itself."""
 import json
+import os
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from zoneinfo import ZoneInfo
 
 from linkedin_idea_generator import collect, ideas, niche, notion, pillars, profiles, sheets
 
@@ -30,29 +33,59 @@ def publish(slug: str, run_folder: str = "", log: Callable[[str], None] = print)
 
 
 def run(slug: str, days: int = 7, write_notion: bool = True, log: Callable[[str], None] = print) -> Dict[str, Any]:
+    profile, n, mix = begin(slug, days, log)
+    posts = collect.collect(n, days=days, log=log, only=only(mix))
+    folder = save_posts(slug, posts, log)
+    summary = write_drafts(slug, n, folder, mix, log)
+    return send(slug, n, folder, summary, write_notion, log)
+
+
+# The stages of a run, also used one per request by the worker on Vercel.
+
+def begin(slug: str, days: int, log: Callable[[str], None] = print):
     profile = profiles.get(slug)
     n = niche.load(profile)
     mix = pillars.plan(slug, n, profile.get("ideas_per_run", pillars.IDEAS_PER_RUN))
     log(f"{n['founder']['name']}: this week's drafts will be " + ", ".join(f"{v} {k}" for k, v in mix.items() if v) + ".")
     log(f"Looking for the best posts and news from the last {days} days (LinkedIn, X, Reddit, Google News)…")
-    posts = collect.collect(n, days=days, log=log, only={k for k, v in mix.items() if v})
+    return profile, n, mix
+
+
+def only(mix: Dict[str, int]) -> set:
+    return {k for k, v in mix.items() if v}
+
+
+def save_posts(slug: str, posts: list, log: Callable[[str], None] = print) -> Path:
     log(f"  {len(posts)} posts and articles after removing duplicates")
     folder = profiles.folder(slug) / "runs" / datetime.now().strftime("%Y-%m-%d_%H%M")
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "posts.json").write_text(json.dumps(posts, indent=1, ensure_ascii=False))  # saved first: scraping costs credit
+    return folder
+
+
+def write_drafts(slug: str, n: Dict[str, Any], folder: Path, mix: Dict[str, int], log: Callable[[str], None] = print) -> Dict[str, Any]:
+    posts = json.loads((folder / "posts.json").read_text())
     candidates = ideas.pick_candidates(posts, mix)
     if not any(candidates.values()):
         raise RuntimeError("No posts found. Check the searches in niche.json or try a longer time window.")
     log(f"Writing {sum(mix.values())} LinkedIn drafts in {n['founder']['name'].split(' ')[0]}'s voice (about 3 minutes)…")
     result = ideas.generate(slug, n, candidates, mix)
-    today = date.today()
     (folder / "ideas.json").write_text(ideas.dump(result))
     (folder / "ideas.md").write_text(ideas.to_markdown(n, result))
     summary: Dict[str, Any] = {"folder": str(folder), "ideas": [i["title"] for i in result["ideas"]], "mix": mix,
                                "relevant_sources": sum(1 for c in result["candidates"] if c.get("relevant"))}
+    (folder / "summary.json").write_text(json.dumps(summary, indent=2))
+    return summary
+
+
+def send(slug: str, n: Dict[str, Any], folder: Path, summary: Dict[str, Any], write_notion: bool = True,
+         log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """Drafts to Notion (and Sheets)."""
+    result = json.loads((folder / "ideas.json").read_text())
+    today = date.today()
     if write_notion and notion.configured():
         log("Adding the drafts to Notion…")
-        summary["notion"] = notion.write_run(profile, n, result, today)
+        summary["notion"] = notion.write_run(profiles.get(slug), n, result, today)
     elif write_notion:
         log("Notion is not set up yet (NOTION_TOKEN / NOTION_PARENT_PAGE_ID); saved on this computer only.")
     if sheets.configured():
@@ -69,7 +102,11 @@ def auto_settings(profile: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _tz(profile: Dict[str, Any]):
-    """Auto runs on this computer's clock (the app runs here), whatever timezone the posting schedule uses."""
+    """Auto runs on this computer's clock (the app runs here), whatever timezone the posting schedule uses. On Vercel
+    the clock is UTC, so it uses the posting schedule's timezone instead."""
+    if os.getenv("VERCEL"):
+        from linkedin_idea_generator.approvals import schedule_config
+        return ZoneInfo(schedule_config(profile)["timezone"])
     return datetime.now().astimezone().tzinfo
 
 

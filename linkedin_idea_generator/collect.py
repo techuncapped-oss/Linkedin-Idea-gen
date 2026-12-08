@@ -34,11 +34,20 @@ def _int(v: Any) -> int:
         return 0
 
 
-# ---------- LinkedIn ----------
+# ---------- the scrapes ----------
+# Each search is one Apify run, described by a "call" (so a run can be started now and read later) and turned into
+# posts by parse().
 
-def linkedin(queries: List[str], per_query: int = 10, days: int = 7) -> List[Dict[str, Any]]:
+def _call(group: str, key: str, run_input: Dict[str, Any], kind: str, label: str = "", timeout_s: int = 600, optional: bool = False) -> Dict[str, Any]:
+    return {"group": group, "key": key, "input": run_input, "kind": kind, "label": label, "timeout_s": timeout_s, "optional": optional}
+
+
+def linkedin_call(queries: List[str], per_query: int = 10, days: int = 7) -> Dict[str, Any]:
     limit = "24h" if days <= 1 else "week" if days <= 7 else "month"
-    items = run_actor("linkedin_post_search", {"searchQueries": queries, "maxPosts": per_query, "postedLimit": limit, "sortBy": "relevance"})
+    return _call("LinkedIn", "linkedin_post_search", {"searchQueries": queries, "maxPosts": per_query, "postedLimit": limit, "sortBy": "relevance"}, "linkedin")
+
+
+def _linkedin_posts(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for it in items:
         if it.get("type") not in (None, "post") or not it.get("content"):
@@ -53,8 +62,6 @@ def linkedin(queries: List[str], per_query: int = 10, days: int = 7) -> List[Dic
     return out
 
 
-# ---------- X ----------
-
 def _x_date(s: str) -> Optional[str]:
     try:
         return datetime.strptime(s, "%a %b %d %H:%M:%S %z %Y").astimezone(timezone.utc).isoformat()
@@ -62,9 +69,16 @@ def _x_date(s: str) -> Optional[str]:
         return None
 
 
-def _x_items(content: str, label: str, per_query: int, since: str, min_likes: int) -> List[Dict[str, Any]]:
-    items = run_actor("x_search", {"twitterContent": content, "queryType": "Top", "lang": "en", "maxItems": per_query,
-                                   "min_faves": min_likes, "since": since, "until": "", "from": ""}, timeout_s=240)
+def _x_since(days: int) -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d_00:00:00_UTC")
+
+
+def _x_call(group: str, content: str, label: str, per_query: int, since: str, min_likes: int) -> Dict[str, Any]:
+    return _call(group, "x_search", {"twitterContent": content, "queryType": "Top", "lang": "en", "maxItems": per_query,
+                                     "min_faves": min_likes, "since": since, "until": "", "from": ""}, "x", label, timeout_s=240)
+
+
+def _x_posts(items: List[Dict[str, Any]], label: str) -> List[Dict[str, Any]]:
     out = []
     for it in items:
         if it.get("type") not in (None, "tweet") or it.get("isRetweet") or not it.get("text"):
@@ -80,32 +94,28 @@ def _x_items(content: str, label: str, per_query: int, since: str, min_likes: in
     return out
 
 
-def x(queries: List[str], per_query: int = 20, days: int = 7, min_likes: int = 20) -> List[Dict[str, Any]]:
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d_00:00:00_UTC")
-    out = []
-    for q in queries:
-        out += _x_items(q, q, per_query, since, min_likes)
-    return out
+def x_calls(queries: List[str], per_query: int = 20, days: int = 7, min_likes: int = 20) -> List[Dict[str, Any]]:
+    since = _x_since(days)
+    return [_x_call("X", q, q, per_query, since, min_likes) for q in queries]
 
 
-def x_accounts(handles: List[str], days: int = 7, per_batch: int = 30, min_likes: int = 20) -> List[Dict[str, Any]]:
+def x_account_calls(handles: List[str], days: int = 7, per_batch: int = 30, min_likes: int = 20) -> List[Dict[str, Any]]:
     """Recent original posts from accounts that break news first (searched in batches of 8 handles)."""
-    since = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d_00:00:00_UTC")
+    since = _x_since(days)
     handles = [h.lstrip("@").strip() for h in handles if h.strip()]
-    out = []
-    for i in range(0, len(handles), 8):
-        batch = handles[i:i + 8]
-        content = "(" + " OR ".join(f"from:{h}" for h in batch) + ") -filter:replies"
-        out += _x_items(content, "tracked accounts", per_batch, since, min_likes)
-    return out
+    return [_x_call("X tracked accounts", "(" + " OR ".join(f"from:{h}" for h in handles[i:i + 8]) + ") -filter:replies",
+                    "tracked accounts", per_batch, since, min_likes) for i in range(0, len(handles), 8)]
 
 
 # ---------- Google News ----------
 
-def news(queries: List[str], days: int = 7, per_query: int = 8) -> List[Dict[str, Any]]:
+def news_call(queries: List[str], days: int = 7, per_query: int = 8) -> Dict[str, Any]:
     timeframe = "1d" if days <= 1 else "7d" if days <= 7 else "30d"
-    items = run_actor("google_news", {"keywords": queries, "maxArticles": per_query, "timeframe": timeframe, "region_language": "US:en",
-                                      "decodeUrls": True, "extractDescriptions": False, "extractImages": False}, timeout_s=300)
+    return _call("Google News", "google_news", {"keywords": queries, "maxArticles": per_query, "timeframe": timeframe, "region_language": "US:en",
+                                                "decodeUrls": True, "extractDescriptions": False, "extractImages": False}, "news", timeout_s=300)
+
+
+def _news_posts(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     out = []
     for it in items:
         url = it.get("url") or it.get("link") or ""
@@ -129,30 +139,41 @@ def _query_text(q: Any) -> str:
     return str(q or "")
 
 
-def reddit(subreddits: List[str], queries: List[str], per_sub: int = 15, days: int = 7) -> List[Dict[str, Any]]:
-    """Top posts of the period in each niche subreddit. Only posts from those subreddits are kept."""
+def reddit_calls(subreddits: List[str], per_sub: int = 15, days: int = 7) -> List[Dict[str, Any]]:
+    """Top posts of the period in each niche subreddit. One subreddit failing shouldn't sink the run (optional)."""
     timeframe = "day" if days <= 1 else "week" if days <= 7 else "month"
-    wanted = {s.removeprefix("r/").lower() for s in subreddits}
+    return [_call("Reddit", "reddit_search", {"subredditName": sub.removeprefix("r/"), "subredditSort": "top", "subredditTimeframe": timeframe,
+                                              "maxPosts": per_sub, "scrapeComments": False, "includeNsfw": False},
+                  "reddit", sub.removeprefix("r/"), timeout_s=240, optional=True) for sub in subreddits]
+
+
+def _reddit_posts(items: List[Dict[str, Any]], name: str) -> List[Dict[str, Any]]:
+    """Only posts from the subreddit asked for are kept."""
     out = []
-    for sub in subreddits:
-        name = sub.removeprefix("r/")
-        try:
-            items = run_actor("reddit_search", {"subredditName": name, "subredditSort": "top", "subredditTimeframe": timeframe,
-                                                "maxPosts": per_sub, "scrapeComments": False, "includeNsfw": False}, timeout_s=240)
-        except ApifyError:
-            continue  # one subreddit failing shouldn't sink the run
-        for it in items:
-            if it.get("kind") not in (None, "post") or it.get("over_18") or it.get("pinned"):
-                continue
-            if str(it.get("subreddit") or "").lower() not in wanted:
-                continue  # the scraper occasionally returns posts from elsewhere
-            media = "video" if it.get("is_video") else "image" if it.get("post_hint") == "image" or it.get("is_gallery") else "text"
-            out.append(_post(
-                "Reddit", str(it.get("id")), it.get("url") or it.get("permalink") or "", it.get("author") or "", it.get("subreddit") or "",
-                it.get("subreddit_subscribers"), it.get("body") or "", it.get("title") or "", it.get("created_utc"),
-                _int(it.get("score")), _int(it.get("num_comments")), 0, None, f"r/{it.get('subreddit') or name}", media,
-            ))
+    for it in items:
+        if it.get("kind") not in (None, "post") or it.get("over_18") or it.get("pinned"):
+            continue
+        if str(it.get("subreddit") or "").lower() != name.lower():
+            continue  # the scraper occasionally returns posts from elsewhere
+        media = "video" if it.get("is_video") else "image" if it.get("post_hint") == "image" or it.get("is_gallery") else "text"
+        out.append(_post(
+            "Reddit", str(it.get("id")), it.get("url") or it.get("permalink") or "", it.get("author") or "", it.get("subreddit") or "",
+            it.get("subreddit_subscribers"), it.get("body") or "", it.get("title") or "", it.get("created_utc"),
+            _int(it.get("score")), _int(it.get("num_comments")), 0, None, f"r/{it.get('subreddit') or name}", media,
+        ))
     return out
+
+
+def parse(call: Dict[str, Any], items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Turn one scrape's dataset items into posts."""
+    kind = call["kind"]
+    if kind == "linkedin":
+        return _linkedin_posts(items)
+    if kind == "x":
+        return _x_posts(items, call["label"])
+    if kind == "reddit":
+        return _reddit_posts(items, call["label"])
+    return _news_posts(items)
 
 
 # ---------- outliers ----------
@@ -218,39 +239,61 @@ def _first_seen(srcs: List[Dict[str, Any]], key: str, cap: int) -> Dict[str, str
     return out
 
 
-def collect(niche: Dict[str, Any], days: int = 7, log: Callable[[str], None] = print, only: Optional[set] = None) -> List[Dict[str, Any]]:
-    """Search the pillars' sources in parallel (only the pillars in `only`, when given) and return every post, scored,
-    best outliers first, news last. Each post carries the pillar whose search found it."""
+def plan(niche: Dict[str, Any], days: int = 7, only: Optional[set] = None) -> Dict[str, Any]:
+    """Every scrape for the pillars' sources (only the pillars in `only`, when given), plus what finish() needs to tag
+    each post with the pillar whose search found it."""
     srcs = [s for s in sources(niche) if not only or not s["pillar"] or s["pillar"] in only]
     li = _first_seen(srcs, "linkedin_queries", 12)  # LinkedIn search is the costly scraper
     xq = _first_seen(srcs, "x_queries", 5)
     subs = _first_seen(srcs, "subreddits", 6)
     nq = _first_seen(srcs, "news_queries", 5)
     handles = [h for s in srcs for h in s.get("x_accounts", [])][:24]
-    tracked_pillar = next((s["pillar"] for s in srcs if s.get("x_accounts")), "")
-    news_pillar = next((s["pillar"] for s in srcs if s.get("news_queries")), "")
-    tasks = {
-        "LinkedIn": lambda: linkedin(list(li), days=days),
-        "X": lambda: x(list(xq), days=days),
-        "X tracked accounts": lambda: x_accounts(handles, days=days),
-        "Reddit": lambda: reddit(list(subs), [], days=days),
-        "Google News": lambda: news(list(nq), days=days),
-    }
-    posts: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        futures = {name: pool.submit(fn) for name, fn in tasks.items() if (name != "X tracked accounts" or handles) and (name != "Google News" or nq)}
-        for name, fut in futures.items():
-            try:
-                got = fut.result()
-                log(f"  {name}: {len(got)} {'articles' if name == 'Google News' else 'posts'}")
-                posts += got
-            except ApifyError as e:
-                log(f"  {name}: skipped ({e})")
+    calls = [linkedin_call(list(li), days=days)] + x_calls(list(xq), days=days) + x_account_calls(handles, days=days) + reddit_calls(list(subs), days=days)
+    if nq:
+        calls.append(news_call(list(nq), days=days))
     lookup = {**{q.lower(): p for q, p in li.items()}, **{q.lower(): p for q, p in xq.items()},
               **{f"r/{s.removeprefix('r/')}".lower(): p for s, p in subs.items()}, **{q.lower(): p for q, p in nq.items()}}
+    return {"calls": calls, "lookup": lookup, "days": days,
+            "tracked_pillar": next((s["pillar"] for s in srcs if s.get("x_accounts")), ""),
+            "news_pillar": next((s["pillar"] for s in srcs if s.get("news_queries")), "")}
+
+
+def finish(plan_: Dict[str, Any], results: List[Any], log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
+    """results[i] is the posts from plan_["calls"][i], or the ApifyError it raised. Returns every post, scored, best
+    outliers first, news last."""
+    posts: List[Dict[str, Any]] = []
+    groups: Dict[str, List[Any]] = {}
+    for call, res in zip(plan_["calls"], results):
+        groups.setdefault(call["group"], []).append((call, res))
+    for name, got in groups.items():
+        ok = [res for call, res in got if not isinstance(res, Exception)]
+        errors = [res for call, res in got if isinstance(res, Exception) and not call["optional"]]
+        if not ok and errors:
+            log(f"  {name}: skipped ({errors[0]})")
+            continue
+        n = sum(len(r) for r in ok)
+        log(f"  {name}: {n} {'articles' if name == 'Google News' else 'posts'}")
+        for r in ok:
+            posts += r
+    lookup = plan_["lookup"]
     for p in posts:
         if p["query"] == "tracked accounts":
-            p["pillar"] = tracked_pillar
+            p["pillar"] = plan_["tracked_pillar"]
         else:  # the news scraper doesn't always say which search found an article
-            p["pillar"] = lookup.get(p["query"].lower(), "") or (news_pillar if p["platform"] == "News" else "")
-    return score_outliers(posts, days)
+            p["pillar"] = lookup.get(p["query"].lower(), "") or (plan_["news_pillar"] if p["platform"] == "News" else "")
+    return score_outliers(posts, plan_["days"])
+
+
+def collect(niche: Dict[str, Any], days: int = 7, log: Callable[[str], None] = print, only: Optional[set] = None) -> List[Dict[str, Any]]:
+    """Run every scrape (five at a time) and return the scored posts."""
+    p = plan(niche, days, only)
+
+    def run(call: Dict[str, Any]) -> Any:
+        try:
+            return parse(call, run_actor(call["key"], call["input"], timeout_s=call["timeout_s"]))
+        except ApifyError as e:
+            return e
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        results = list(pool.map(run, p["calls"]))
+    return finish(p, results, log)

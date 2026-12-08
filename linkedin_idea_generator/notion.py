@@ -121,6 +121,10 @@ def _niche_blocks(niche: Dict[str, Any]) -> List[dict]:
 def ensure_workspace(profile: Dict[str, Any], niche: Dict[str, Any]) -> Dict[str, str]:
     ids = profile.get("notion") or {}
     if ids.get("page_id") and ids.get("drafts_db") and ids.get("inspiration_db"):
+        if ids.get("views_created") is False:  # the board was made but adding its views failed last time
+            create_views(ids["drafts_db"])
+            ids["views_created"] = True
+            profiles.save(profile)
         return ids
     name = niche["founder"]["name"]
     page = _req("POST", "/pages", {
@@ -175,9 +179,11 @@ def ensure_workspace(profile: Dict[str, Any], niche: Dict[str, Any]) -> Dict[str
     })
     from linkedin_idea_generator.approvals import SCHEMA_VERSION  # new boards already have the latest schema
     ids = {"page_id": page["id"], "page_url": page.get("url", ""), "drafts_db": drafts["id"], "inspiration_db": inspiration["id"],
-           "schema_version": SCHEMA_VERSION}
-    create_views(drafts["id"])
+           "schema_version": SCHEMA_VERSION, "views_created": False}
     profile["notion"] = ids
+    profiles.save(profile)  # saved before the views, so a failure there can't lead to a second workspace
+    create_views(drafts["id"])
+    ids["views_created"] = True
     profiles.save(profile)
     return ids
 

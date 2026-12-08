@@ -51,18 +51,30 @@ def _post_text(p: Dict[str, Any]) -> str:
     return f"[{str(when)[:10]} · {eng.get('likes', 0)} reactions · {eng.get('comments', 0)} comments]\n{(p.get('content') or '').strip()[:1500]}"
 
 
-def scrape(profile: Dict[str, Any]) -> Dict[str, Any]:
-    """LinkedIn profile details and the 20 most recent original posts."""
+PROFILE_INPUT = {"profileScraperMode": "Profile details no email ($4 per 1k)"}
+
+
+def scrape_inputs(profile: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """The two Apify inputs: profile details and the 20 most recent original posts."""
     url = profile["linkedin_url"]
-    prof = run_actor("linkedin_profile", {"queries": [url], "profileScraperMode": "Profile details no email ($4 per 1k)"})
+    return {"linkedin_profile": {"queries": [url], **PROFILE_INPUT},
+            "linkedin_profile_posts": {"targetUrls": [url], "maxPosts": 20, "includeReposts": False}}
+
+
+def save_raw(profile: Dict[str, Any], prof: List[Dict[str, Any]], posts: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not prof:
-        raise RuntimeError(f"Could not read the LinkedIn profile {url}. Check that it is public.")
-    posts = run_actor("linkedin_profile_posts", {"targetUrls": [url], "maxPosts": 20, "includeReposts": False})
+        raise RuntimeError(f"Could not read the LinkedIn profile {profile['linkedin_url']}. Check that it is public.")
     raw = profiles.folder(profile["slug"]) / "raw"
     raw.mkdir(parents=True, exist_ok=True)
     (raw / "linkedin_profile.json").write_text(json.dumps(prof, indent=1))
     (raw / "linkedin_posts.json").write_text(json.dumps(posts, indent=1))
     return {"profile": prof[0], "posts": posts}
+
+
+def scrape(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """LinkedIn profile details and the 20 most recent original posts."""
+    inputs = scrape_inputs(profile)
+    return save_raw(profile, run_actor("linkedin_profile", inputs["linkedin_profile"]), run_actor("linkedin_profile_posts", inputs["linkedin_profile_posts"]))
 
 
 def analyse(profile: Dict[str, Any], posts: List[Dict[str, Any]], brand_docs: str = "") -> Dict[str, Any]:
@@ -96,17 +108,23 @@ def capture(profile: Dict[str, Any], refresh_scrape: bool = True) -> Dict[str, A
     """Scrape (or reuse) the profile and posts, have Claude describe the niche, save niche.json."""
     raw = profiles.folder(profile["slug"]) / "raw"
     if refresh_scrape or not (raw / "linkedin_profile.json").exists():
-        src = scrape(profile)
-        li_profile, posts = src["profile"], src["posts"]
-    else:
-        li_profile = (json.loads((raw / "linkedin_profile.json").read_text()) or [{}])[0]
-        posts = json.loads((raw / "linkedin_posts.json").read_text())
+        scrape(profile)
+    niche = describe(profile)
+    niche["pillar_sources"] = plan_sources(profile, niche)
+    save(profile["slug"], niche)
+    return niche
+
+
+def describe(profile: Dict[str, Any]) -> Dict[str, Any]:
+    """Claude's niche from the scraped profile and posts in raw/, saved without pillar sources (load() adds them)."""
+    raw = profiles.folder(profile["slug"]) / "raw"
+    li_profile = (json.loads((raw / "linkedin_profile.json").read_text()) or [{}])[0]
+    posts = json.loads((raw / "linkedin_posts.json").read_text())
     niche = analyse(li_profile, posts, brand.docs(profile["slug"]))
     niche["linkedin_url"] = profile["linkedin_url"]
     niche["followers"] = li_profile.get("followerCount")
     niche["captured_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     niche["voice_samples"] = [(p.get("content") or "").strip()[:1200] for p in posts[:4] if p.get("content")]
-    niche["pillar_sources"] = plan_sources(profile, niche)
     save(profile["slug"], niche)
     if not profile.get("name"):
         profile["name"] = niche["founder"]["name"]

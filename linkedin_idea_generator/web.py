@@ -5,81 +5,95 @@ the Notion board, and every picture the app made.
 Start it with the "Start LinkedIn Idea Generator.command" file (double-click), or:
     ./.venv/bin/python -m linkedin_idea_generator.web
 then open http://localhost:8765. It only listens on this computer.
+
+On Vercel (app.py) the slow work runs in short steps (worker.py) that the open page asks for, data/ lives in Redis
+(store.py), and APP_PASSWORD protects the page.
 """
+import base64
 import json
+import os
 import re
+import secrets
 import threading
 import time
 import traceback
-import uuid
-from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Optional
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from linkedin_idea_generator import approvals, niche, notion, pillars, pipeline, profiles
+from linkedin_idea_generator import approvals, design, niche, notion, pillars, pipeline, profiles, skills, store, worker
 from linkedin_idea_generator.config import settings
 
 PORT = 8765
+ON_VERCEL = bool(os.getenv("VERCEL"))
+PASSWORD = os.getenv("APP_PASSWORD", "")
+CRON_SECRET = os.getenv("CRON_SECRET", "")
 app = FastAPI(title="LinkedIn Idea Generator")
 
-_jobs: Dict[str, Dict[str, Any]] = {}
-_lock = threading.Lock()
-_sync_lock = threading.Lock()
-SYNC_EVERY_S = 120
-_sync_state: Dict[str, Any] = {"last": None, "running": False, "log": [], "current": ""}
 
+# ---------- password and storage ----------
 
-# ---------- Notion board sync ----------
-
-def run_sync() -> None:
-    """Make pictures for cards moved to In Progress or Re-design and schedule cards moved to Approved, for every profile."""
-    if not notion.configured() or not _sync_lock.acquire(blocking=False):
-        return
+def _password_ok(request: Request) -> bool:
+    auth = request.headers.get("authorization", "")
+    if not auth.lower().startswith("basic "):
+        return False
     try:
-        _sync_state["running"] = True
-        for p in profiles.all_profiles():
-            lines: list = []
-
-            def note(line: str, _lines=lines) -> None:
-                _lines.append(line)
-                _sync_state["current"] = f"{p.get('name') or p['slug']}: {line}"
-
-            stamp = datetime.now().strftime("%d %b %H:%M")
-            try:
-                res = approvals.sync(p["slug"], log=note)
-                if any(res.values()):
-                    _sync_state["log"] = ([f"{stamp} · {p.get('name') or p['slug']}"] + lines + _sync_state["log"])[:80]
-            except Exception as e:  # keep checking the other profiles
-                traceback.print_exc()
-                _sync_state["log"] = [f"{stamp} · {p.get('name') or p['slug']}: {_friendly(e)}"] + _sync_state["log"][:79]
-        _sync_state["last"] = datetime.now().isoformat(timespec="seconds")
-    finally:
-        _sync_state["running"] = False
-        _sync_state["current"] = ""
-        _sync_lock.release()
+        _, _, given = base64.b64decode(auth[6:]).decode().partition(":")
+    except ValueError:
+        return False
+    return secrets.compare_digest(given, PASSWORD)
 
 
-def _start_due_auto_runs() -> None:
-    for p in profiles.all_profiles():
-        if not _active() and pipeline.auto_due(p):
-            pipeline.mark_auto_attempt(p["slug"])
-            _start_job(p["linkedin_url"], 7, trigger="auto")
+def _cron_ok(request: Request) -> bool:
+    return bool(CRON_SECRET) and secrets.compare_digest(request.headers.get("authorization", ""), f"Bearer {CRON_SECRET}")
+
+
+@app.middleware("http")
+async def guard(request: Request, call_next):
+    """Ask for APP_PASSWORD (any user name); the cron may call /api/tick with CRON_SECRET instead. On Vercel the
+    password is required, since anyone with the link could otherwise spend the API credit. Keeps data/ in sync."""
+    cron = request.url.path == "/api/tick" and _cron_ok(request)
+    if not cron:
+        if ON_VERCEL and not PASSWORD:
+            return HTMLResponse("Set APP_PASSWORD in the Vercel project's environment variables, then redeploy.", 503)
+        if PASSWORD and not _password_ok(request):
+            return Response("Password needed", 401, {"WWW-Authenticate": 'Basic realm="LinkedIn Idea Generator"'})
+    if store.enabled():
+        try:
+            store.pull()
+        except Exception:
+            traceback.print_exc()
+            return JSONResponse({"detail": "Could not reach the Redis storage. Try again in a moment."}, 503)
+    response = await call_next(request)
+    if store.enabled():
+        try:
+            store.push()
+        except Exception:
+            traceback.print_exc()
+    return response
+
+
+# ---------- the work (worker.py) ----------
+
+@app.api_route("/api/tick", methods=["GET", "POST"])
+def tick():
+    """Do the next steps of a drafts run or the Notion sync. The page calls it while open; the cron once a day."""
+    return worker.tick()
 
 
 def _loop() -> None:
+    """On your computer: keep the work going in the background."""
     while True:
-        time.sleep(SYNC_EVERY_S)
         try:
-            _start_due_auto_runs()
+            if worker.tick().get("more"):
+                continue
         except Exception:
             traceback.print_exc()
-        if not _active():  # don't compete with a drafts run for credit and time
-            run_sync()
+        time.sleep(5)
 
 
 # ---------- draft runs ----------
@@ -94,82 +108,24 @@ class AutoIn(BaseModel):
     weekday: Optional[int] = None
 
 
-def _active() -> Optional[Dict[str, Any]]:
-    return next((j for j in _jobs.values() if j["status"] == "running"), None)
-
-
-def _friendly(e: Exception) -> str:
-    msg = str(e)
-    if "Monthly usage hard limit exceeded" in msg or "platform-feature-disabled" in msg or "usage" in msg.lower() and "limit" in msg.lower():
-        return "Your Apify credit for this month is used up. Upgrade the Apify plan or wait for next month."
-    if "credit balance is too low" in msg.lower():
-        return "The Anthropic (Claude) account is out of credit. Add credit at console.anthropic.com."
-    return msg or e.__class__.__name__
-
-
-def _work(job: Dict[str, Any], url: str, days: int) -> None:
-    def log(line: str) -> None:
-        job["log"].append(line.strip())
-
-    try:
-        handle = profiles.handle_from_url(url)
-        existing = next((p for p in profiles.all_profiles() if profiles.handle_from_url(p["linkedin_url"]) == handle), None)
-        if existing:
-            profile = existing
-        else:
-            profile = profiles.create(url)
-            log("New person: reading their LinkedIn profile and recent posts…")
-            n = niche.capture(profile)
-            log(f"Their niche: {n['niche_summary']}")
-        job["profile"] = profile["slug"]
-        job["name"] = profile.get("name") or profiles.get(profile["slug"]).get("name") or profile["slug"]
-        summary = pipeline.run(profile["slug"], days=days, log=log)
-        result = json.loads(open(f"{summary['folder']}/ideas.json").read())
-        job["ideas"] = [{"title": i["title"], "format": i["format"], "pillar": i["pillar"], "hook": (i["hooks"] or [""])[0]} for i in result["ideas"]]
-        job["notion"] = summary.get("notion")
-        job["status"] = "done"
-        log("Done.")
-    except Exception as e:  # report every failure to the page
-        traceback.print_exc()
-        job["error"] = _friendly(e)
-        job["status"] = "failed"
-        if job.get("trigger") == "auto" and job.get("profile"):
-            pipeline.mark_auto_attempt(job["profile"], error=job["error"])
-    finally:
-        job["finished_at"] = datetime.now().isoformat(timespec="seconds")
-
-
-def _start_job(url: str, days: int, trigger: str = "manual") -> Dict[str, Any]:
-    with _lock:
-        if _active():
-            raise HTTPException(409, "Drafts are already being made for someone. Wait for that to finish.")
-        job = {"id": uuid.uuid4().hex[:10], "status": "running", "url": url, "log": [], "ideas": [], "notion": None, "trigger": trigger,
-               "error": None, "profile": None, "name": "", "started_at": datetime.now().isoformat(timespec="seconds")}
-        try:
-            existing = next((p for p in profiles.all_profiles() if profiles.handle_from_url(p["linkedin_url"]) == profiles.handle_from_url(url)), None)
-            if existing:
-                job["profile"], job["name"] = existing["slug"], existing.get("name") or existing["slug"]
-        except ValueError:
-            pass
-        _jobs[job["id"]] = job
-    threading.Thread(target=_work, args=(job, url, max(1, min(days, 30))), daemon=True).start()
-    return job
-
-
 @app.post("/api/jobs")
 def start_job(body: JobIn):
     try:
         profiles.handle_from_url(body.url)
     except ValueError as e:
         raise HTTPException(400, str(e))
-    return _start_job(body.url, body.days)
+    try:
+        return worker.start_job(body.url, body.days)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
 
 
 @app.get("/api/jobs/{job_id}")
 def get_job(job_id: str):
-    if job_id not in _jobs:
+    job = worker.get_job(job_id) if re.fullmatch(r"[0-9a-f]{10}", job_id) else None
+    if not job:
         raise HTTPException(404, "Unknown job")
-    return _jobs[job_id]
+    return job
 
 
 @app.post("/api/profiles/{slug}/auto")
@@ -181,7 +137,7 @@ def set_auto(slug: str, body: AutoIn):
     return {"ok": True}
 
 
-def _next_mix(p: Dict[str, Any]) -> Dict[str, int]:
+def _next_mix(p):
     path = niche.niche_path(p["slug"])
     if not path.exists():
         return {}
@@ -210,22 +166,24 @@ def status():
                                 "next": nxt.strftime("%a %d %b, %H:%M") if nxt else None},
                        "next_mix": _next_mix(p),
                        "posting": {"days": [pipeline.WEEKDAYS[d][:3] for d in cfg["days"]], "time": cfg["linkedin_times"][0], "timezone": cfg["timezone"]}})
-    active = _active()
+    active = worker.active_job()
     return {"credit": credit, "notion": notion.configured(), "profiles": people, "active_job": active["id"] if active else None,
-            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS]}
+            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL,
+            "setup": {"storage": store.enabled() or not ON_VERCEL, "pictures": bool(design.REMOTE_BROWSER) or not ON_VERCEL,
+                      "files": skills.BASE.exists() and design.FONT.exists()}}
 
 
 @app.post("/api/sync")
 def sync_now():
-    if _sync_state["running"]:
-        raise HTTPException(409, "Already checking Notion.")
-    threading.Thread(target=run_sync, daemon=True).start()
+    worker.request_sync()
     return {"ok": True}
 
 
 @app.get("/api/sync")
 def sync_status():
-    return {**_sync_state, "every_minutes": SYNC_EVERY_S // 60}
+    st = worker.sync_state()
+    return {"last": st["last"], "running": st["running"] or st["requested"], "log": st["log"], "current": st["current"],
+            "every_minutes": worker.SYNC_EVERY_S // 60}
 
 
 # ---------- pictures ----------
@@ -240,7 +198,7 @@ def visuals():
         file = meta.get("file")
         out.append({"person": names.get(slug, slug), "idea": meta.get("idea_title", ""), "pillar": meta.get("pillar", ""), "format": meta.get("format", ""),
                     "status": meta.get("status", ""), "version": meta.get("version") or meta.get("making_version") or 1, "error": meta.get("error", ""),
-                    "image": f"/visuals/{slug}/{folder.name}/{file}" if file and (folder / file).exists() else None,
+                    "image": f"/visuals/{slug}/{folder.name}/{file}" if file else None,
                     "notion": meta.get("notion_url", ""), "when": meta.get("ready_at") or meta.get("started_at") or ""})
     return sorted(out, key=lambda g: g["when"], reverse=True)
 
@@ -250,7 +208,7 @@ def visual_file(slug: str, folder: str, name: str, download: int = 0):
     if not re.fullmatch(r"[a-z0-9-]{1,40}", slug) or not re.fullmatch(r"[0-9a-f]{32}", folder) or not re.fullmatch(r"v\d{1,3}\.(png|gif)", name):
         raise HTTPException(404, "Not found")
     path = profiles.PROFILES / slug / "visuals" / folder / name
-    if not path.exists():
+    if not store.ensure(path):
         raise HTTPException(404, "Not found")
     return FileResponse(path, media_type="image/gif" if name.endswith(".gif") else "image/png",
                         filename=f"{slug}-{folder[:6]}-{name}" if download else None)
@@ -258,7 +216,8 @@ def visual_file(slug: str, folder: str, name: str, download: int = 0):
 
 @app.on_event("startup")
 def _start_loop() -> None:
-    threading.Thread(target=_loop, daemon=True).start()
+    if not ON_VERCEL:  # Vercel freezes background threads; the page drives the work there
+        threading.Thread(target=_loop, daemon=True).start()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -413,8 +372,30 @@ async function loadStatus() {
   $('addbtn').disabled = busy;
   let c = s.credit ? `Apify credit left this month: $${s.credit.left.toFixed(2)} of $${Number(s.credit.limit).toFixed(2)}.` + (s.credit.left < 0.6 ? ' Not enough for another run.' : '') : '';
   if (!s.notion) c += ' Notion is not connected, so drafts are only saved on this computer.';
+  const su = s.setup || {};
+  if (!su.storage) c += ' Storage is not set up (add Upstash Redis in Vercel), so people and pictures are lost when the app restarts.';
+  if (!su.pictures) c += ' Pictures cannot be made: set BROWSER_WS_ENDPOINT.';
+  if (!su.files) c += ' The skills or font files are missing from the deployment.';
   $('credit').textContent = c;
   if (s.active_job && !polling) follow(s.active_job);
+  if (s.drive) drive();
+}
+
+// On Vercel nothing runs in the background: while this page is open it asks the server to do the next step.
+let driving = false, wake = null;
+function kick() { if (wake) wake(); }
+async function drive() {
+  if (driving) return;
+  driving = true;
+  while (true) {
+    let next = 60000;
+    try {
+      const t = await fetch('/api/tick', {method: 'POST'}).then(r => r.json());
+      next = t.busy ? 10000 : t.wait ? 15000 : t.more ? 1000 : 60000;
+    } catch (e) { next = 20000; }
+    await new Promise(r => { wake = r; setTimeout(r, next); });
+    wake = null;
+  }
 }
 
 function personCard(p) {
@@ -459,7 +440,7 @@ async function start(url) {
   const r = await fetch('/api/jobs', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({url, days: 7})});
   const j = await r.json();
   if (!r.ok) { $('adderr').textContent = j.detail || 'Could not start.'; $('adderr').hidden = false; $('add').open = true; return; }
-  follow(j.id); loadStatus();
+  follow(j.id); loadStatus(); kick();
 }
 
 function follow(id) {
@@ -513,9 +494,9 @@ $('addbtn').onclick = () => { const url = $('url').value.trim();
   if (!/linkedin\.com\/in\//i.test(url)) { $('adderr').textContent = 'Paste a LinkedIn profile link, like https://www.linkedin.com/in/their-name/'; $('adderr').hidden = false; return; }
   start(url); };
 $('url').addEventListener('keydown', e => { if (e.key === 'Enter') $('addbtn').click(); });
-$('syncbtn').onclick = async () => { await fetch('/api/sync', {method: 'POST'}); setTimeout(loadSync, 300); };
-setInterval(loadSync, 5000); loadSync();
-setInterval(loadGallery, 10000); loadGallery();
+$('syncbtn').onclick = async () => { await fetch('/api/sync', {method: 'POST'}); setTimeout(loadSync, 300); kick(); };
+setInterval(loadSync, 10000); loadSync();
+setInterval(loadGallery, 30000); loadGallery();
 setInterval(() => { if (!polling) loadStatus(); }, 30000); loadStatus();
 </script>
 </body></html>"""

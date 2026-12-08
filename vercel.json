@@ -1,0 +1,8 @@
+{
+  "functions": {
+    "app.py": { "maxDuration": 300 }
+  },
+  "crons": [
+    { "path": "/api/tick", "schedule": "30 2 * * *" }
+  ]
+}

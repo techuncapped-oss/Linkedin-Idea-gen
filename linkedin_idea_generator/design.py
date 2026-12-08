@@ -11,7 +11,11 @@ is added by the template so it is always right. Re-design passes the previous ve
 import base64
 import io
 import json
+import mimetypes
+import os
+import re
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from linkedin_idea_generator import brand, llm
@@ -210,17 +214,37 @@ def page_html(slug: str, design: Dict[str, Any]) -> str:
 
 # ---------- rendering ----------
 
+# A hosted browser (e.g. Browserless) for servers without Chrome, such as Vercel: its CDP websocket URL with the token.
+REMOTE_BROWSER = os.getenv("BROWSER_WS_ENDPOINT", "")
+
+
 def _browser(p):
+    if REMOTE_BROWSER:
+        return p.chromium.connect_over_cdp(REMOTE_BROWSER, timeout=60000)
     try:
         return p.chromium.launch(channel="chrome")
     except Exception:  # no Chrome installed: Playwright's own Chromium (python -m playwright install chromium)
         return p.chromium.launch()
 
 
+def _inline_files(html: str) -> str:
+    """file:// links (font, photo) as data: URIs, since a hosted browser can't read this server's disk."""
+    def data_uri(m: "re.Match") -> str:
+        path = Path(unquote(urlparse(m.group(0)).path))
+        if not path.exists():
+            return m.group(0)
+        mime = mimetypes.guess_type(path.name)[0] or ("font/ttf" if path.suffix == ".ttf" else "application/octet-stream")
+        return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode()}"
+    return re.sub(r"file://[^\"')\s]+", data_uri, html)
+
+
 def _open(p, html_path: Path, scale: float):
     b = _browser(p)
     page = b.new_page(viewport={"width": W, "height": H}, device_scale_factor=scale)
-    page.goto(html_path.as_uri())
+    if REMOTE_BROWSER:
+        page.set_content(_inline_files(html_path.read_text()), wait_until="load", timeout=60000)
+    else:
+        page.goto(html_path.as_uri())
     page.evaluate("document.fonts.ready")
     try:
         page.wait_for_function("[...document.images].every(i => i.complete)", timeout=8000)
@@ -346,25 +370,52 @@ Its HTML:
                           max_tokens=32000, effort="high", images=[_b64(png)])
 
 
+def make_step(state: Dict[str, Any], log: Callable[[str], None] = print) -> Dict[str, Any]:
+    """One stage of making a picture (design, render, review, fix, animate), so each can run in its own short request.
+    state: slug, idea, fmt, folder, version, previous, feedback, previous_png, stage ("design" to start, "done" at the end).
+    Saves v<N>.html/.png (and .gif) and v<N>.json; state["out"] has their file names when done."""
+    slug, idea, fmt, folder, version = state["slug"], state["idea"], state["fmt"], Path(state["folder"]), state["version"]
+    html_path, png = folder / f"v{version}.html", folder / f"v{version}.png"
+    stage = state["stage"]
+    if stage == "design":
+        folder.mkdir(parents=True, exist_ok=True)
+        prev_png = Path(state["previous_png"]) if state.get("previous_png") else None
+        d = design(slug, idea, fmt, state.get("previous"), state.get("feedback", ""), prev_png)
+        html_path.write_text(page_html(slug, d))
+        return {**state, "design": d, "stage": "render"}
+    if stage == "render":
+        return {**state, "problems": render_png(html_path, png), "stage": "review"}
+    if stage == "review":
+        log("Checking the picture…")
+        qa = review(slug, idea, fmt, state["design"], png, state.get("problems", []))
+        if qa["verdict"] == "fix" and qa["html"].strip():
+            d = {**state["design"], "html": qa["html"]}
+            html_path.write_text(page_html(slug, d))
+            return {**state, "design": d, "qa": qa["problems"], "stage": "rerender"}
+        return {**state, "qa": qa["problems"], "stage": "gif" if fmt == "GIF" else "save"}
+    if stage == "rerender":
+        render_png(html_path, png)
+        return {**state, "stage": "gif" if fmt == "GIF" else "save"}
+    if stage == "gif":
+        log("Animating it into a GIF…")
+        d = state["design"]
+        render_gif(html_path, folder / f"v{version}.gif", "build" if d.get("animation") == "build" else "ambient", d.get("loop_ms") or 4000)
+        return {**state, "stage": "save"}
+    if stage == "save":
+        d = state["design"]
+        (folder / f"v{version}.json").write_text(json.dumps({"design": d, "qa": state.get("qa", []), "format": fmt}, indent=2, ensure_ascii=False))
+        out = {"html": html_path.name, "png": png.name, "gif": f"v{version}.gif" if fmt == "GIF" else None}
+        return {**state, "out": out, "stage": "done"}
+    raise ValueError(f"Unknown picture stage {stage}")
+
+
 def make(slug: str, idea: Dict[str, str], fmt: str, folder: Path, version: int, log: Callable[[str], None] = print,
          previous: Optional[Dict[str, Any]] = None, feedback: str = "", previous_png: Optional[Path] = None) -> Dict[str, Any]:
     """Design, render, review once, and save v<N>.html/.png (and .gif). Returns paths and the design."""
-    folder.mkdir(parents=True, exist_ok=True)
-    d = design(slug, idea, fmt, previous, feedback, previous_png)
-    html_path, png = folder / f"v{version}.html", folder / f"v{version}.png"
-    html_path.write_text(page_html(slug, d))
-    problems = render_png(html_path, png)
-    log("Checking the picture…")
-    qa = review(slug, idea, fmt, d, png, problems)
-    if qa["verdict"] == "fix" and qa["html"].strip():
-        d = {**d, "html": qa["html"]}
-        html_path.write_text(page_html(slug, d))
-        render_png(html_path, png)
-    out = {"design": d, "html": html_path, "png": png, "gif": None, "qa": qa["problems"]}
-    if fmt == "GIF":
-        log("Animating it into a GIF…")
-        gif = folder / f"v{version}.gif"
-        render_gif(html_path, gif, "build" if d.get("animation") == "build" else "ambient", d.get("loop_ms") or 4000)
-        out["gif"] = gif
-    (folder / f"v{version}.json").write_text(json.dumps({"design": d, "qa": qa["problems"], "format": fmt}, indent=2, ensure_ascii=False))
-    return out
+    state = {"slug": slug, "idea": idea, "fmt": fmt, "folder": str(folder), "version": version, "previous": previous,
+             "feedback": feedback, "previous_png": str(previous_png) if previous_png else "", "stage": "design"}
+    while state["stage"] != "done":
+        state = make_step(state, log)
+    o = state["out"]
+    return {"design": state["design"], "html": folder / o["html"], "png": folder / o["png"], "gif": folder / o["gif"] if o["gif"] else None,
+            "qa": state.get("qa", [])}

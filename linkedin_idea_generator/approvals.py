@@ -243,7 +243,8 @@ def _visual_format(fmt: str) -> Optional[str]:
     return fmt if fmt in ("Graphic", "GIF") else LEGACY_VISUAL.get(fmt)
 
 
-def make_visual(profile: Dict[str, Any], page: Dict[str, Any], log: Callable[[str], None], redesign: bool = False) -> bool:
+def begin_visual(profile: Dict[str, Any], page: Dict[str, Any], log: Callable[[str], None], redesign: bool = False) -> Dict[str, Any]:
+    """Mark the card as Making and return the state that visual_step() advances one stage at a time."""
     slug = profile["slug"]
     idea = read_idea(page)
     fmt = _visual_format(idea["format"]) or "Graphic"  # a text post sent to Re-design gets a graphic
@@ -258,32 +259,54 @@ def make_visual(profile: Dict[str, Any], page: Dict[str, Any], log: Callable[[st
     _save_meta(folder, idea_title=idea["title"], pillar=idea["pillar"], format=fmt, notion_url=page.get("url", ""), status="making",
                making_version=version, started_at=datetime.now().isoformat(timespec="seconds"), error="")
     log(f"{'Re-designing' if redesign else 'Making'} the {'GIF' if fmt == 'GIF' else 'picture'} for \"{idea['title'][:60]}\" (about 2 to 4 minutes)…")
-    previous, prev_png = None, None
+    previous, prev_png = None, ""
     if redesign and version > 1 and (folder / f"v{version - 1}.json").exists():
         previous = json.loads((folder / f"v{version - 1}.json").read_text())["design"]
-        prev_png = folder / f"v{version - 1}.png"
+        prev_png = str(folder / f"v{version - 1}.png")
+    return {"profile": slug, "page_id": page["id"], "redesign": redesign, "history": meta.get("history", []),
+            "design": {"slug": slug, "idea": idea, "fmt": fmt, "folder": str(folder), "version": version, "previous": previous,
+                       "feedback": feedback, "previous_png": prev_png, "stage": "design"}}
+
+
+def visual_step(state: Dict[str, Any], log: Callable[[str], None]) -> Dict[str, Any]:
+    """One stage of the picture; the last one puts it on the card and moves the card to Review. state["done"] at the end."""
+    d = state["design"]
+    if d["stage"] != "done":
+        return {**state, "design": design.make_step(d, log)}
+    folder, version, fmt, feedback = Path(d["folder"]), d["version"], d["fmt"], d["feedback"]
+    main = folder / (d["out"]["gif"] or d["out"]["png"])
+    log("Adding it to the card in Notion…")
+    stamp = datetime.now().strftime("%d %b %Y, %H:%M")
+    caption = f"Version {version} · {fmt} · made {stamp}" + (f" · from your notes: {feedback[:300]}" if feedback else "")
+    _replace_visual(state["page_id"], [
+        {"object": "block", "type": "image", "image": {"type": "file_upload", "file_upload": {"id": _upload(main)}}},
+        _block("paragraph", caption), _block("paragraph", "Alt text for LinkedIn: " + d["design"].get("alt_text", "")),
+    ])
+    props = {"Visual": {"select": {"name": "Ready"}}, "Status": {"select": {"name": REVIEW}}}
+    if state["redesign"] and feedback:
+        props["Design Notes"] = _rt("")  # used; clear so the next round starts fresh
+    _req("PATCH", f"/pages/{state['page_id']}", {"properties": props})
+    _save_meta(folder, status="ready", version=version, file=main.name, png=d["out"]["png"], ready_at=datetime.now().isoformat(timespec="seconds"),
+               history=state["history"] + [{"version": version, "feedback": feedback, "at": stamp}])
+    log(f"Done: the {'GIF' if fmt == 'GIF' else 'picture'} is on the card, which is now in \"{REVIEW}\".")
+    return {**state, "done": True}
+
+
+def fail_visual(state: Dict[str, Any], e: Exception, log: Callable[[str], None]) -> None:
+    """Keep the card where it is; retry only after someone touches it."""
+    failed = _req("PATCH", f"/pages/{state['page_id']}", {"properties": {"Visual": {"select": {"name": "Failed"}}}})
+    _save_meta(Path(state["design"]["folder"]), status="failed", error=str(e)[:300], failed_edit=failed.get("last_edited_time", ""))
+    log(f"The picture could not be made ({str(e)[:160]}). Move the card again to retry.")
+
+
+def make_visual(profile: Dict[str, Any], page: Dict[str, Any], log: Callable[[str], None], redesign: bool = False) -> bool:
+    state = begin_visual(profile, page, log, redesign)
     try:
-        out = design.make(slug, idea, fmt, folder, version, log, previous, feedback, prev_png)
-        main = out["gif"] or out["png"]
-        log("Adding it to the card in Notion…")
-        stamp = datetime.now().strftime("%d %b %Y, %H:%M")
-        caption = f"Version {version} · {fmt} · made {stamp}" + (f" · from your notes: {feedback[:300]}" if feedback else "")
-        _replace_visual(page["id"], [
-            {"object": "block", "type": "image", "image": {"type": "file_upload", "file_upload": {"id": _upload(main)}}},
-            _block("paragraph", caption), _block("paragraph", "Alt text for LinkedIn: " + out["design"].get("alt_text", "")),
-        ])
-        props = {"Visual": {"select": {"name": "Ready"}}, "Status": {"select": {"name": REVIEW}}}
-        if redesign and feedback:
-            props["Design Notes"] = _rt("")  # used; clear so the next round starts fresh
-        _req("PATCH", f"/pages/{page['id']}", {"properties": props})
-        _save_meta(folder, status="ready", version=version, file=main.name, png=out["png"].name, ready_at=datetime.now().isoformat(timespec="seconds"),
-                   history=meta.get("history", []) + [{"version": version, "feedback": feedback, "at": stamp}])
-        log(f"Done: the {'GIF' if fmt == 'GIF' else 'picture'} is on the card, which is now in \"{REVIEW}\".")
+        while not state.get("done"):
+            state = visual_step(state, log)
         return True
-    except Exception as e:  # keep the card where it is; retry only after someone touches it
-        failed = _req("PATCH", f"/pages/{page['id']}", {"properties": {"Visual": {"select": {"name": "Failed"}}}})
-        _save_meta(folder, status="failed", error=str(e)[:300], failed_edit=failed.get("last_edited_time", ""))
-        log(f"The picture could not be made ({str(e)[:160]}). Move the card again to retry.")
+    except Exception as e:
+        fail_visual(state, e, log)
         return False
 
 
@@ -364,13 +387,16 @@ def schedule_approved(profile: Dict[str, Any], log: Callable[[str], None]) -> in
 
 # ---------- the sync ----------
 
-def sync(slug: str, log: Callable[[str], None] = print) -> Dict[str, int]:
+def scan(slug: str, log: Callable[[str], None] = print) -> Tuple[Dict[str, int], List[Tuple[Dict[str, Any], bool]]]:
+    """The quick part of the sync: text posts to Review and approved posts scheduled. Returns the counts and the cards
+    that need a (new) picture, as (page, redesign)."""
     profile = profiles.get(slug)
     if not (profile.get("notion") or {}).get("drafts_db"):
-        return {"visuals": 0, "to_review": 0, "scheduled": 0}
+        return {"to_review": 0, "scheduled": 0}, []
     ensure_schema(profile)
     db = profile["notion"]["drafts_db"]
-    visuals = to_review = 0
+    to_review = 0
+    pictures: List[Tuple[Dict[str, Any], bool]] = []
     for page in _query(db, {"property": "Status", "select": {"equals": IN_PROGRESS}}):
         if _prop_text(page, "Repurposed"):
             continue  # an idea already turned into posts before the LinkedIn-only change
@@ -379,9 +405,15 @@ def sync(slug: str, log: Callable[[str], None] = print) -> Dict[str, int]:
             log(f"Text post moved to \"{REVIEW}\": \"{_prop_text(page, 'Name')[:60]}\"")
             to_review += 1
         elif _due(profile, page, redesign=False):
-            visuals += make_visual(profile, page, log)
+            pictures.append((page, False))
     for page in _query(db, {"property": "Status", "select": {"equals": REDESIGN}}):
         if _due(profile, page, redesign=True):
-            visuals += make_visual(profile, page, log, redesign=True)
+            pictures.append((page, True))
     scheduled = schedule_approved(profile, log)
-    return {"visuals": visuals, "to_review": to_review, "scheduled": scheduled}
+    return {"to_review": to_review, "scheduled": scheduled}, pictures
+
+
+def sync(slug: str, log: Callable[[str], None] = print) -> Dict[str, int]:
+    counts, pictures = scan(slug, log)
+    visuals = sum(make_visual(profiles.get(slug), page, log, redesign) for page, redesign in pictures)
+    return {"visuals": visuals, **counts}
