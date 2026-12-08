@@ -165,12 +165,14 @@ def save(slug: str, niche: Dict[str, Any]) -> None:
     niche_path(slug).write_text(json.dumps(niche, indent=2, ensure_ascii=False))
 
 
-def load(profile: Dict[str, Any]) -> Dict[str, Any]:
+def load(profile: Dict[str, Any], plan: bool = True) -> Dict[str, Any]:
+    """plan=False skips planning per-pillar sources when they are missing (the collector then searches the niche's
+    general queries for every pillar), which saves a Claude call."""
     path = niche_path(profile["slug"])
     if not path.exists():
         return capture(profile)
     niche = json.loads(path.read_text())
-    if not niche.get("pillar_sources"):  # niches captured before content pillars existed
+    if plan and not niche.get("pillar_sources"):  # niches captured before content pillars existed
         niche["pillar_sources"] = plan_sources(profile, niche)
         save(profile["slug"], niche)
     return niche

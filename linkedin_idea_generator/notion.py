@@ -12,6 +12,7 @@ GIF). The board columns drive the app (see approvals.py). Views use the Notion v
 """
 import os
 import re
+import time
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
@@ -263,36 +264,37 @@ def idea_blocks(idea: Dict[str, Any]) -> List[dict]:
     return blocks
 
 
-def write_run(profile: Dict[str, Any], niche: Dict[str, Any], result: Dict[str, Any], today: date) -> Dict[str, Any]:
+def find_workspace(name: str) -> Dict[str, Any]:
+    """The ids of an existing "<name> · Content Engine" board under the parent page, found through Notion search,
+    or {} if there is none. Lets the app work without keeping anything itself."""
+    title = f"{name} · Content Engine"
+    parent = _page_id(settings.notion_parent_page_id)
+    found = _req("POST", "/search", {"query": title, "filter": {"property": "object", "value": "page"}, "page_size": 20})
+    for page in found.get("results", []):
+        texts = (page.get("properties", {}).get("title") or {}).get("title") or []
+        if "".join(t.get("plain_text", "") for t in texts).strip() != title:
+            continue
+        if (page.get("parent") or {}).get("page_id", "").replace("-", "") != parent or page.get("archived") or page.get("in_trash"):
+            continue
+        dbs = {}
+        for b in _req("GET", f"/blocks/{page['id']}/children", params={"page_size": 100}).get("results", []):
+            if b["type"] == "child_database":
+                dbs[b["child_database"]["title"]] = b["id"]
+        if dbs.get("Drafts") and dbs.get("Inspiration"):
+            return {"page_id": page["id"], "page_url": page.get("url", ""), "drafts_db": dbs["Drafts"], "inspiration_db": dbs["Inspiration"]}
+    return {}
+
+
+def write_run(profile: Dict[str, Any], niche: Dict[str, Any], result: Dict[str, Any], today: date,
+              deadline: Optional[float] = None) -> Dict[str, Any]:
+    """Drafts first, then the weekly brief, then the inspiration rows (only while time allows, if a deadline is given)."""
     ids = ensure_workspace(profile, niche)
     from linkedin_idea_generator import approvals  # older boards get the new columns and fields first
     approvals.ensure_schema(profile, niche)
-    insp_has_pillar = "Pillar" in _req("GET", f"/databases/{ids['inspiration_db']}")["properties"]
-
-    # inspiration rows for relevant candidates
-    insp_page: Dict[str, str] = {}
-    for p in result["candidates"]:
-        if not p.get("relevant"):
-            continue
-        title = (p["title"] or p["text"] or p["url"]).strip().split("\n")[0][:120]
-        props = {
-            "Post": {"title": _text(title)}, "Platform": {"select": {"name": p["platform"]}}, "Author": _rt(p["author"] or p["handle"]),
-            "URL": {"url": p["url"]}, "Outlier": {"number": p["outlier_score"] or None}, "Engagement": {"number": p["engagement"]},
-            "Likes": {"number": p["likes"]}, "Comments": {"number": p["comments"]}, "Shares": {"number": p["shares"]},
-            "Views": {"number": p.get("views")}, "Format": {"select": {"name": p["media"]}}, "Query": _rt(p["query"]),
-            "Why it worked": _rt(p.get("why_it_worked", "")), "Collected": {"date": {"start": today.isoformat()}},
-        }
-        if insp_has_pillar and p.get("pillar"):
-            props["Pillar"] = {"select": {"name": p["pillar"]}}
-        if p.get("posted_at") and re.match(r"\d{4}-\d{2}-\d{2}", str(p["posted_at"])):
-            props["Posted"] = {"date": {"start": str(p["posted_at"])[:10]}}
-        body = [_paragraphs(p["title"])[0]] if p["title"] else []
-        body += _paragraphs((p["text"] or "")[:6000])[:40]
-        page = _req("POST", "/pages", {"parent": {"database_id": ids["inspiration_db"]}, "properties": props, "children": body[:90]})
-        insp_page[p["id"]] = page["id"]
 
     # the week's drafts (no date yet: approving one gives it the next posting slot)
     draft_urls = []
+    used_in: Dict[str, List[str]] = {}
     icons = {"Newsjacking": "📰", "Authority": "🧠", "Conversion": "🎯", "Personal": "🙋"}
     for idea in result["ideas"]:
         top = max(idea["sources"], key=lambda s: s["outlier_score"] or 0) if idea["sources"] else None
@@ -315,8 +317,7 @@ def write_run(profile: Dict[str, Any], niche: Dict[str, Any], result: Dict[str, 
         _append(page["id"], blocks[90:])
         draft_urls.append(page.get("url", ""))
         for s in idea["sources"]:
-            if s["id"] in insp_page:
-                _req("PATCH", f"/pages/{insp_page[s['id']]}", {"properties": {"Used in": {"relation": [{"id": page["id"]}]}}})
+            used_in.setdefault(s["id"], []).append(page["id"])
 
     # weekly brief
     brief = [_heading("Trends this week")]
@@ -326,4 +327,29 @@ def write_run(profile: Dict[str, Any], niche: Dict[str, Any], result: Dict[str, 
                                                       for i, u in zip(result["ideas"], draft_urls) if u]
     week = _req("POST", "/pages", {"parent": {"type": "page_id", "page_id": ids["page_id"]}, "icon": {"type": "emoji", "emoji": "🗓️"},
                                    "properties": {"title": {"title": _text(f"Week of {today.strftime('%d %b %Y')}")}}, "children": brief[:90]})
-    return {"workspace": ids.get("page_url"), "brief": week.get("url"), "drafts": draft_urls, "inspiration_rows": len(insp_page)}
+
+    # inspiration rows for relevant candidates, linked to the drafts they inspired
+    insp_has_pillar = "Pillar" in _req("GET", f"/databases/{ids['inspiration_db']}")["properties"]
+    rows = 0
+    for p in sorted((c for c in result["candidates"] if c.get("relevant")), key=lambda c: c["id"] not in used_in):
+        if deadline and time.time() > deadline:
+            break
+        title = (p["title"] or p["text"] or p["url"]).strip().split("\n")[0][:120]
+        props = {
+            "Post": {"title": _text(title)}, "Platform": {"select": {"name": p["platform"]}}, "Author": _rt(p["author"] or p["handle"]),
+            "URL": {"url": p["url"]}, "Outlier": {"number": p["outlier_score"] or None}, "Engagement": {"number": p["engagement"]},
+            "Likes": {"number": p["likes"]}, "Comments": {"number": p["comments"]}, "Shares": {"number": p["shares"]},
+            "Views": {"number": p.get("views")}, "Format": {"select": {"name": p["media"]}}, "Query": _rt(p["query"]),
+            "Why it worked": _rt(p.get("why_it_worked", "")), "Collected": {"date": {"start": today.isoformat()}},
+        }
+        if p["id"] in used_in:
+            props["Used in"] = {"relation": [{"id": d} for d in used_in[p["id"]]]}
+        if insp_has_pillar and p.get("pillar"):
+            props["Pillar"] = {"select": {"name": p["pillar"]}}
+        if p.get("posted_at") and re.match(r"\d{4}-\d{2}-\d{2}", str(p["posted_at"])):
+            props["Posted"] = {"date": {"start": str(p["posted_at"])[:10]}}
+        body = [_paragraphs(p["title"])[0]] if p["title"] else []
+        body += _paragraphs((p["text"] or "")[:6000])[:40]
+        _req("POST", "/pages", {"parent": {"database_id": ids["inspiration_db"]}, "properties": props, "children": body[:90]})
+        rows += 1
+    return {"workspace": ids.get("page_url"), "brief": week.get("url"), "drafts": draft_urls, "inspiration_rows": rows}

@@ -7,10 +7,12 @@ the post's engagement divided by the median engagement of posts from the same pl
 eight times the typical post for that topic. News articles have no engagement; they are kept newest first.
 """
 import statistics
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
+from linkedin_idea_generator import apify
 from linkedin_idea_generator.apify import ApifyError, run_actor
 from linkedin_idea_generator.config import settings
 
@@ -286,6 +288,53 @@ def finish(plan_: Dict[str, Any], results: List[Any], log: Callable[[str], None]
         else:  # the news scraper doesn't always say which search found an article
             p["pillar"] = lookup.get(p["query"].lower(), "") or (plan_["news_pillar"] if p["platform"] == "News" else "")
     return score_outliers(posts, plan_["days"])
+
+
+def collect_until(plan_: Dict[str, Any], deadline: float, log: Callable[[str], None] = print) -> List[Dict[str, Any]]:
+    """Start every scrape at once and take what they found by the deadline; scrapes still going then are stopped
+    and their posts so far are used."""
+    calls = plan_["calls"]
+    results: List[Any] = [None] * len(calls)
+    runs: Dict[int, Dict[str, Any]] = {}
+
+    def start(i: int) -> None:
+        try:
+            runs[i] = apify.start(calls[i]["key"], calls[i]["input"], calls[i]["timeout_s"])
+        except ApifyError as e:
+            results[i] = e
+
+    with ThreadPoolExecutor(max_workers=10) as pool:
+        list(pool.map(start, range(len(calls))))
+
+    def read(i: int, partial: bool) -> None:
+        try:
+            results[i] = parse(calls[i], apify.items(calls[i]["key"], runs[i], partial=partial))
+        except Exception as e:  # one scrape failing shouldn't sink the run
+            results[i] = ApifyError(str(e))
+
+    while True:
+        waiting = [i for i in runs if results[i] is None]
+        for i in waiting:
+            try:
+                runs[i] = apify.check(runs[i]["id"])
+            except Exception:
+                continue  # Apify unreachable for a moment: ask again
+            if apify.finished(runs[i]):
+                read(i, partial=False)
+        waiting = [i for i in runs if results[i] is None]
+        if not waiting:
+            break
+        if time.time() >= deadline:
+            log(f"  {len(waiting)} slow search(es) stopped early to keep this quick")
+            for i in waiting:
+                try:
+                    apify.abort(runs[i]["id"])
+                except Exception:
+                    pass
+                read(i, partial=True)
+            break
+        time.sleep(3)
+    return finish(plan_, results, log)
 
 
 def collect(niche: Dict[str, Any], days: int = 7, log: Callable[[str], None] = print, only: Optional[set] = None) -> List[Dict[str, Any]]:

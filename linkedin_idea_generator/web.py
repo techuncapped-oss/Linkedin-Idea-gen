@@ -12,20 +12,21 @@ On Vercel (app.py) the slow work runs in short steps (worker.py) that the open p
 import base64
 import json
 import os
+import queue
 import re
 import secrets
 import threading
 import time
 import traceback
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from linkedin_idea_generator import approvals, design, niche, notion, pillars, pipeline, profiles, skills, store, worker
+from linkedin_idea_generator import approvals, design, niche, notion, pillars, pipeline, profiles, quick, skills, store, worker
 from linkedin_idea_generator.config import settings
 
 PORT = 8765
@@ -33,6 +34,8 @@ ON_VERCEL = bool(os.getenv("VERCEL"))
 PASSWORD = os.getenv("APP_PASSWORD", "")
 USERNAME = os.getenv("APP_USERNAME", "")  # empty: any user name
 CRON_SECRET = os.getenv("CRON_SECRET", "")
+# On Vercel without Redis nothing is kept on the server: each drafts run happens inside one request (quick.py)
+QUICK = ON_VERCEL and not store.enabled()
 app = FastAPI(title="LinkedIn Idea Generator")
 
 
@@ -96,6 +99,48 @@ def _loop() -> None:
         except Exception:
             traceback.print_exc()
         time.sleep(5)
+
+
+# ---------- one-request drafts run (quick.py) ----------
+
+class RunIn(BaseModel):
+    url: str
+    days: int = 7
+    niche: Optional[Dict[str, Any]] = None  # remembered by the browser from the last run
+    history: Optional[Dict[str, int]] = None
+
+
+@app.post("/api/run")
+def quick_run(body: RunIn):
+    """Make drafts in this one request, streaming progress as JSON lines: {"log"}, then {"done"} or {"error"}."""
+    try:
+        profiles.handle_from_url(body.url)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    q: "queue.Queue" = queue.Queue()
+
+    def work() -> None:
+        try:
+            q.put({"done": quick.run(body.url, max(1, min(body.days, 30)), body.niche, body.history, log=lambda line: q.put({"log": line.strip()}))})
+        except Exception as e:
+            traceback.print_exc()
+            q.put({"error": worker.friendly(e)})
+        q.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+
+    def stream():
+        while True:
+            try:
+                item = q.get(timeout=10)
+            except queue.Empty:
+                yield "\n"  # keeps the connection open while a slow step runs
+                continue
+            if item is None:
+                return
+            yield json.dumps(item, ensure_ascii=False) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 # ---------- draft runs ----------
@@ -170,7 +215,7 @@ def status():
                        "posting": {"days": [pipeline.WEEKDAYS[d][:3] for d in cfg["days"]], "time": cfg["linkedin_times"][0], "timezone": cfg["timezone"]}})
     active = worker.active_job()
     return {"credit": credit, "notion": notion.configured(), "profiles": people, "active_job": active["id"] if active else None,
-            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL,
+            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL and not QUICK, "quick": QUICK,
             "setup": {"storage": store.enabled() or not ON_VERCEL, "pictures": bool(design.REMOTE_BROWSER) or not ON_VERCEL,
                       "files": skills.BASE.exists() and design.FONT.exists()}}
 
@@ -331,6 +376,8 @@ a { color: var(--accent); }
       <span class="col">Scheduled</span><span class="arrow">→</span><span class="col">Published</span>
       <span class="muted small" style="margin-left:6px">· picture not right? → <span class="col app">Re-design</span></span>
     </div>
+    <p class="nowbox idle" id="quicknote" hidden>This online version makes the drafts. Pictures for Graphic and GIF cards, and
+      scheduling approved cards, are done by the app on your computer for now: open it and move the cards in Notion as below.</p>
     <div class="how">
       <div class="how-step"><div class="num">1</div><div><b>Pick a draft:</b> drag it from Idea to <b>In Progress</b>.
         <p>If it is a <b>Graphic</b> or <b>GIF</b> post, the app makes the picture in the brand style (2 to 4 minutes), adds it to the card and moves the card to Review.
@@ -342,14 +389,14 @@ a { color: var(--accent); }
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="syncsec">
     <div class="section-head"><h2>What the app is doing</h2>
       <button id="syncbtn" type="button" class="btn ghost">Check Notion now</button></div>
     <div class="nowbox idle" id="nowbox">…</div>
     <details><summary>Recent activity</summary><ol class="steps" id="synclog"></ol></details>
   </section>
 
-  <section class="card">
+  <section class="card" id="picsec">
     <div class="section-head"><h2>Pictures</h2><span class="muted small">Newest first. Also on each card in Notion.</span></div>
     <div class="gallery" id="gallery"></div>
   </section>
@@ -359,7 +406,17 @@ a { color: var(--accent); }
 <script>
 const $ = id => document.getElementById(id);
 const DAYS = ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday','Sunday'];
-let polling = null, busy = false;
+let polling = null, busy = false, QUICK = false, running = false;
+const STORE_KEY = 'lig-people';
+function handleOf(url) { const m = /linkedin\.com\/in\/([^/?#]+)/i.exec(url || ''); return m ? m[1].toLowerCase() : url; }
+function savedPeople() { try { return JSON.parse(localStorage.getItem(STORE_KEY)) || {}; } catch (e) { return {}; } }
+function savePerson(r) {
+  try {
+    const all = savedPeople();
+    all[handleOf(r.url)] = {name: r.name, url: r.url, niche: r.niche, history: r.history, notion: r.notion && r.notion.workspace, last_run: r.date};
+    localStorage.setItem(STORE_KEY, JSON.stringify(all));
+  } catch (e) {}
+}
 function el(tag, attrs, text) { const e = document.createElement(tag); Object.assign(e, attrs || {}); if (text != null) e.textContent = text; return e; }
 function chip(pillar, n) { return el('span', {className: 'chip ' + pillar}, (n != null ? n + ' ' : '') + pillar); }
 
@@ -368,6 +425,16 @@ async function loadStatus() {
   busy = !!s.active_job;
   if (s.pillars) $('splittext').textContent = s.pillars.map(p => p.share + '% ' + p.name).join(' · ');
   const box = $('people'); box.innerHTML = '';
+  if (s.quick) {
+    QUICK = true;
+    ['syncsec', 'picsec'].forEach(id => $(id).hidden = true); $('quicknote').hidden = false;
+    const ppl = Object.values(savedPeople());
+    if (!ppl.length) box.append(el('p', {className: 'muted'}, 'No one yet. Use "Add a new person" below.'));
+    for (const p of ppl) box.append(quickCard(p));
+    $('add').open = !ppl.length; $('addbtn').disabled = running;
+    $('credit').textContent = s.credit ? `Apify credit left this month: $${s.credit.left.toFixed(2)} of $${Number(s.credit.limit).toFixed(2)}.` : '';
+    return;
+  }
   if (!s.profiles.length) box.append(el('p', {className: 'muted'}, 'No one added yet. Use "Add a new person" below.'));
   for (const p of s.profiles) box.append(personCard(p));
   $('add').open = !s.profiles.length;
@@ -398,6 +465,66 @@ async function drive() {
     await new Promise(r => { wake = r; setTimeout(r, next); });
     wake = null;
   }
+}
+
+function quickCard(p) {
+  const card = el('div', {className: 'person'});
+  const top = el('div', {className: 'p-top'});
+  top.append(el('div', {className: 'avatar', ariaHidden: 'true'}, (p.name || '?').charAt(0).toUpperCase()));
+  const who = el('div', {className: 'grow'});
+  who.append(el('div', {className: 'p-name'}, p.name), el('div', {className: 'muted small'}, p.last_run ? 'Last drafts: ' + p.last_run : 'No drafts yet'));
+  top.append(who);
+  if (p.notion) top.append(el('a', {className: 'btn ghost', href: p.notion, target: '_blank', rel: 'noopener'}, 'Open Notion board ↗'));
+  const now = el('button', {className: 'btn accent', type: 'button', disabled: running}, 'Make drafts now');
+  now.onclick = () => runQuick(p.url);
+  top.append(now); card.append(top);
+  return card;
+}
+
+function showResult(j) {
+  $('r-title').textContent = `${j.ideas.length} drafts are in Notion` + (j.name ? ' for ' + j.name : '');
+  const box = $('r-result'); box.innerHTML = '';
+  for (const i of j.ideas) { const d = el('div', {className: 'result-idea'}); const c = el('div', {className: 'chips'}); c.append(chip(i.pillar), el('span', {className: 'chip'}, i.format)); d.append(c, el('div', null, i.title)); box.append(d); }
+  if (j.notion && j.notion.workspace) box.append(el('a', {className: 'btn accent', href: j.notion.workspace, target: '_blank', rel: 'noopener', style: 'margin-top:12px'}, 'Open in Notion ↗'));
+}
+
+// One request does the whole run and streams its progress; the browser remembers the person for next time.
+async function runQuick(url) {
+  if (running) return;
+  running = true;
+  const saved = savedPeople()[handleOf(url)] || {};
+  $('adderr').hidden = true; $('running').hidden = false; $('r-err').hidden = true; $('r-result').innerHTML = '';
+  $('r-title').innerHTML = '<span class="spinner"></span>';
+  $('r-title').append(document.createTextNode('Making drafts' + (saved.name ? ' for ' + saved.name : '') + '… about 2 to 4 minutes, keep this tab open'));
+  const log = $('r-log'); log.innerHTML = '';
+  document.querySelectorAll('.btn.accent').forEach(b => b.disabled = true); $('addbtn').disabled = true;
+  $('running').scrollIntoView({behavior: 'smooth', block: 'start'});
+  let result = null, error = null;
+  try {
+    const r = await fetch('/api/run', {method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify({url, days: 7, niche: saved.niche || null, history: saved.history || null})});
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.detail || 'Could not start (' + r.status + ')'); }
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '';
+    while (true) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, {stream: true});
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line) continue;
+        const m = JSON.parse(line);
+        if (m.log) log.append(el('li', null, m.log));
+        if (m.done) result = m.done;
+        if (m.error) error = m.error;
+      }
+    }
+  } catch (e) { error = error || String(e.message || e); }
+  running = false;
+  if (result) { savePerson(result); showResult(result); }
+  else { $('r-title').textContent = 'Something went wrong'; $('r-err').textContent = error || 'The connection closed before the drafts were ready. Try again.'; $('r-err').hidden = false; }
+  loadStatus();
 }
 
 function personCard(p) {
@@ -438,6 +565,7 @@ function personCard(p) {
 }
 
 async function start(url) {
+  if (QUICK) return runQuick(url);
   $('adderr').hidden = true;
   const r = await fetch('/api/jobs', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({url, days: 7})});
   const j = await r.json();
@@ -448,22 +576,22 @@ async function start(url) {
 function follow(id) {
   $('running').hidden = false; $('r-err').hidden = true; $('r-result').innerHTML = '';
   polling = setInterval(async () => {
-    const j = await fetch('/api/jobs/' + id).then(r => r.json());
+    const r = await fetch('/api/jobs/' + id);
+    if (!r.ok) { clearInterval(polling); polling = null; $('running').hidden = true; loadStatus(); return; }
+    const j = await r.json();
     $('r-title').innerHTML = '<span class="spinner"></span>';
     $('r-title').append(document.createTextNode('Making drafts' + (j.name ? ' for ' + j.name : '') + (j.trigger === 'auto' ? ' (weekly auto run)' : '') + '…'));
     const log = $('r-log'); log.innerHTML = ''; for (const line of j.log) log.append(el('li', null, line));
     if (j.status === 'running') return;
     clearInterval(polling); polling = null;
     if (j.status === 'failed') { $('r-title').textContent = 'Something went wrong'; $('r-err').textContent = j.error; $('r-err').hidden = false; loadStatus(); return; }
-    $('r-title').textContent = `${j.ideas.length} drafts are in Notion` + (j.name ? ' for ' + j.name : '');
-    const box = $('r-result');
-    for (const i of j.ideas) { const d = el('div', {className: 'result-idea'}); const c = el('div', {className: 'chips'}); c.append(chip(i.pillar), el('span', {className: 'chip'}, i.format)); d.append(c, el('div', null, i.title)); box.append(d); }
-    if (j.notion && j.notion.workspace) box.append(el('a', {className: 'btn accent', href: j.notion.workspace, target: '_blank', rel: 'noopener', style: 'margin-top:12px'}, 'Open in Notion ↗'));
+    showResult(j);
     loadStatus();
   }, 3000);
 }
 
 async function loadSync() {
+  if (QUICK) return;
   const s = await fetch('/api/sync').then(r => r.json());
   const box = $('nowbox');
   if (s.running) { box.className = 'nowbox'; box.innerHTML = '<span class="spinner"></span>'; box.append(document.createTextNode(s.current || 'Looking at the Notion boards…')); }
@@ -475,6 +603,7 @@ async function loadSync() {
 }
 
 async function loadGallery() {
+  if (QUICK) return;
   const items = await fetch('/api/visuals').then(r => r.json());
   const g = $('gallery'); g.innerHTML = '';
   if (!items.length) { g.append(el('p', {className: 'muted', style: 'grid-column: 1 / -1; margin: 0'}, 'No pictures yet. Drag a Graphic or GIF draft to In Progress in Notion.')); return; }

@@ -42,9 +42,14 @@ def finished(run: Dict[str, Any]) -> bool:
     return run["status"] not in ("READY", "RUNNING")
 
 
-def items(key: str, run: Dict[str, Any], max_items: int = 500) -> List[Dict[str, Any]]:
-    """A finished run's dataset items."""
-    if run["status"] not in ("SUCCEEDED", "TIMED-OUT"):
+def abort(run_id: str) -> None:
+    """Stop a run (it keeps what it scraped so far)."""
+    httpx.post(f"{API}/actor-runs/{run_id}/abort", params={"token": settings.apify_token}, timeout=30)
+
+
+def items(key: str, run: Dict[str, Any], max_items: int = 500, partial: bool = False) -> List[Dict[str, Any]]:
+    """A finished run's dataset items. partial=True also reads a run that is still going or was aborted."""
+    if not partial and run["status"] not in ("SUCCEEDED", "TIMED-OUT"):
         raise ApifyError(f"{ACTORS[key]} run {run['id']} ended with status {run['status']}")
     # A timed-out run still keeps what it scraped; use it.
     out = httpx.get(f"{API}/datasets/{run['defaultDatasetId']}/items", params={"token": settings.apify_token, "clean": "true", "limit": max_items},

@@ -80,13 +80,13 @@ def write_drafts(slug: str, n: Dict[str, Any], folder: Path, mix: Dict[str, int]
 
 
 def send(slug: str, n: Dict[str, Any], folder: Path, summary: Dict[str, Any], write_notion: bool = True,
-         log: Callable[[str], None] = print) -> Dict[str, Any]:
+         log: Callable[[str], None] = print, deadline: Optional[float] = None) -> Dict[str, Any]:
     """Drafts to Notion (and Sheets)."""
     result = json.loads((folder / "ideas.json").read_text())
     today = date.today()
     if write_notion and notion.configured():
         log("Adding the drafts to Notion…")
-        summary["notion"] = notion.write_run(profiles.get(slug), n, result, today)
+        summary["notion"] = notion.write_run(profiles.get(slug), n, result, today, deadline)
     elif write_notion:
         log("Notion is not set up yet (NOTION_TOKEN / NOTION_PARENT_PAGE_ID); saved on this computer only.")
     if sheets.configured():
