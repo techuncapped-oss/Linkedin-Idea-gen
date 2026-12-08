@@ -6,7 +6,8 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
+# Vercel's filesystem is read-only except /tmp (wiped between cold starts); DATA_DIR overrides either default.
+DATA = Path(os.getenv("DATA_DIR") or ("/tmp/data" if os.getenv("VERCEL") else ROOT / "data"))
 load_dotenv(ROOT / ".env")
 
 
