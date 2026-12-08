@@ -177,6 +177,27 @@ def get_job(job_id: str):
     return job
 
 
+@app.delete("/api/profiles/{slug}")
+def delete_profile(slug: str, name: str = ""):
+    """Move the person's Notion board to Notion's trash (restorable for 30 days) and remove them from the app."""
+    if not re.fullmatch(r"[\w%.-]{1,100}", slug):
+        raise HTTPException(404, "Unknown person")
+    profile = next((p for p in profiles.all_profiles() if p["slug"] == slug), None)
+    name = (profile or {}).get("name") or name
+    board = ((profile or {}).get("notion") or {}).get("page_id")
+    if not board and name and notion.configured():
+        board = notion.find_workspace(name).get("page_id")
+    if board:
+        try:
+            notion.trash_workspace(board)
+        except notion.NotionError as e:
+            if "404" not in str(e):  # already gone from Notion: still remove them here
+                raise HTTPException(502, str(e))
+    if profile:
+        store.remove_folder(profiles.folder(slug))
+    return {"ok": True, "notion_board_deleted": bool(board), "name": name}
+
+
 @app.post("/api/profiles/{slug}/auto")
 def set_auto(slug: str, body: AutoIn):
     try:
@@ -311,6 +332,7 @@ h1 { margin:0; font-size: 1.75rem; letter-spacing: -.015em; } h2 { margin: 0 0 4
 .btn { font: inherit; font-weight: 600; border: 0; border-radius: 10px; padding: 10px 16px; background: var(--ink); color: var(--card); cursor: pointer; text-decoration: none; display: inline-block; }
 .btn.accent { background: var(--accent); color: #fff; }
 .btn.ghost { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+.btn.danger { background: transparent; color: var(--bad); border: 1px solid var(--line); }
 .btn[disabled] { opacity: .45; cursor: not-allowed; }
 .chips { display:flex; gap: 6px; flex-wrap: wrap; }
 .chip { font-size: .8rem; font-weight: 600; padding: 2px 10px; border-radius: 999px; background: var(--chip); white-space: nowrap; }
@@ -484,6 +506,18 @@ async function drive() {
   }
 }
 
+async function deletePerson(p, btn) {
+  if (!confirm(`Delete ${p.name}?\n\nTheir Notion board (all drafts, inspiration and weekly briefs) moves to Notion's trash, where you can restore it for 30 days. They are also removed from this app.`)) return;
+  btn.disabled = true; btn.textContent = 'Deleting…';
+  try {
+    const r = await fetch(`/api/profiles/${encodeURIComponent(p.slug)}?name=${encodeURIComponent(p.name || '')}`, {method: 'DELETE'});
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.detail || 'Could not delete (' + r.status + ')');
+    try { const all = savedPeople(); delete all[p.slug]; delete all[handleOf(p.url)]; localStorage.setItem(STORE_KEY, JSON.stringify(all)); } catch (e) {}
+  } catch (e) { alert(String(e.message || e)); btn.disabled = false; btn.textContent = 'Delete'; return; }
+  loadStatus();
+}
+
 function showResult(j) {
   $('r-title').textContent = `${j.ideas.length} drafts are in Notion` + (j.name ? ' for ' + j.name : '');
   const box = $('r-result'); box.innerHTML = '';
@@ -559,7 +593,9 @@ function personCard(p) {
   now.onclick = () => start(p.url);
   const chk = el('button', {className: 'btn ghost', type: 'button'}, 'Check Notion now');
   chk.onclick = () => checkNotion(true, {slug: p.slug, name: p.name, btn: chk});
-  const acts = el('div', {className: 'p-acts'}); acts.append(now, chk);
+  const del = el('button', {className: 'btn danger', type: 'button', disabled: running}, 'Delete');
+  del.onclick = () => deletePerson(p, del);
+  const acts = el('div', {className: 'p-acts'}); acts.append(now, chk, del);
   ctl.append(left, acts); card.append(ctl);
 
   const line = el('div', {className: 'status-line muted'});

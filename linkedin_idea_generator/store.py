@@ -139,6 +139,20 @@ def remove(path: Path) -> None:
             d.pop(rel, None)
 
 
+def remove_folder(folder: Path) -> None:
+    """Delete a folder here and every file under it in storage."""
+    import shutil
+    shutil.rmtree(folder, ignore_errors=True)
+    if not enabled():
+        return
+    with _lock:
+        prefix = _rel(folder).rstrip("/") + "/"
+        _sql("DELETE FROM app_files WHERE left(path, length(%s)) = %s", (prefix, prefix), fetch=False)
+        for d in (_versions, _stats, _remote):
+            for rel in [r for r in d if r.startswith(prefix)]:
+                d.pop(rel, None)
+
+
 # ---------- lock ----------
 
 def acquire(name: str, ttl_s: int) -> Optional[str]:

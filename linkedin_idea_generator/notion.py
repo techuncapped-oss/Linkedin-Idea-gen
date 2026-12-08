@@ -296,6 +296,11 @@ def all_workspaces() -> List[tuple]:
         cursor = r["next_cursor"]
 
 
+def trash_workspace(page_id: str) -> None:
+    """Move a person's board page (and its Drafts, Inspiration and weekly briefs) to Notion's trash."""
+    _req("PATCH", f"/pages/{page_id}", {"archived": True})
+
+
 def find_workspace(name: str) -> Dict[str, Any]:
     """The ids of an existing "<name> · Content Engine" board under the parent page, found through Notion search,
     or {} if there is none. Lets the app work without keeping anything itself."""
