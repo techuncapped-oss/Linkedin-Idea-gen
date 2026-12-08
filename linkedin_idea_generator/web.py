@@ -194,8 +194,13 @@ def _next_mix(p):
     return pillars.plan(p["slug"], n, p.get("ideas_per_run", pillars.IDEAS_PER_RUN))
 
 
-@app.get("/api/status")
-def status():
+_credit_cache = {"at": 0.0, "value": None}
+
+
+def _apify_credit():
+    """This month's Apify credit, asked at most once a minute (Apify is a slow round trip)."""
+    if time.time() - _credit_cache["at"] < 60:
+        return _credit_cache["value"]
     credit = None
     try:
         d = httpx.get("https://api.apify.com/v2/users/me/limits", params={"token": settings.apify_token}, timeout=15).json()["data"]
@@ -203,6 +208,13 @@ def status():
         credit = {"used": round(used, 2), "limit": limit, "left": round(max(0, limit - used), 2)}
     except Exception:
         pass
+    _credit_cache.update(at=time.time(), value=credit)
+    return credit
+
+
+@app.get("/api/status")
+def status():
+    credit = _apify_credit()
     people = []
     for p in profiles.all_profiles():
         last = pipeline.last_run_at(p)
