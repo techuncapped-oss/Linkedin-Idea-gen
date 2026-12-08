@@ -31,6 +31,7 @@ from linkedin_idea_generator.config import settings
 PORT = 8765
 ON_VERCEL = bool(os.getenv("VERCEL"))
 PASSWORD = os.getenv("APP_PASSWORD", "")
+USERNAME = os.getenv("APP_USERNAME", "")  # empty: any user name
 CRON_SECRET = os.getenv("CRON_SECRET", "")
 app = FastAPI(title="LinkedIn Idea Generator")
 
@@ -42,10 +43,11 @@ def _password_ok(request: Request) -> bool:
     if not auth.lower().startswith("basic "):
         return False
     try:
-        _, _, given = base64.b64decode(auth[6:]).decode().partition(":")
+        user, _, given = base64.b64decode(auth[6:]).decode().partition(":")
     except ValueError:
         return False
-    return secrets.compare_digest(given, PASSWORD)
+    user_ok = not USERNAME or secrets.compare_digest(user.encode(), USERNAME.encode())
+    return secrets.compare_digest(given.encode(), PASSWORD.encode()) and user_ok
 
 
 def _cron_ok(request: Request) -> bool:
@@ -54,7 +56,7 @@ def _cron_ok(request: Request) -> bool:
 
 @app.middleware("http")
 async def guard(request: Request, call_next):
-    """Ask for APP_PASSWORD (any user name); the cron may call /api/tick with CRON_SECRET instead. On Vercel the
+    """Ask for APP_USERNAME (any, if not set) and APP_PASSWORD; the cron may call /api/tick with CRON_SECRET instead. On Vercel the
     password is required, since anyone with the link could otherwise spend the API credit. Keeps data/ in sync."""
     cron = request.url.path == "/api/tick" and _cron_ok(request)
     if not cron:
