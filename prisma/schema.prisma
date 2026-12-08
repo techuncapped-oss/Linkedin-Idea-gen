@@ -1,0 +1,30 @@
+// Tables for the LinkedIn Idea Generator, in Neon Postgres.
+// Create or update them with:  npx prisma@6.16.2 db push --schema prisma/schema.prisma
+// (reads DATABASE_URL from .env). The Python app reads and writes them with psycopg (linkedin_idea_generator/store.py).
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+/// Everything the app keeps under data/, one row per file: each person's profile, niche and brand files, their
+/// drafts runs, and the pictures made for Notion cards. The version changes on every write, so a server only
+/// downloads the files another server changed.
+model AppFile {
+  path      String   @id
+  data      Bytes
+  version   String
+  updatedAt DateTime @default(now()) @map("updated_at")
+
+  @@map("app_files")
+}
+
+/// Short locks (for example while a weekly Auto run is made) so two server copies don't do the same work.
+/// A lock frees itself when it expires.
+model AppLock {
+  name      String   @id
+  token     String
+  expiresAt DateTime @map("expires_at")
+
+  @@map("app_locks")
+}

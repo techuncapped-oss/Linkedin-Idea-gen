@@ -34,8 +34,9 @@ ON_VERCEL = bool(os.getenv("VERCEL"))
 PASSWORD = os.getenv("APP_PASSWORD", "")
 USERNAME = os.getenv("APP_USERNAME", "")  # empty: any user name
 CRON_SECRET = os.getenv("CRON_SECRET", "")
-# On Vercel without Redis nothing is kept on the server: each drafts run happens inside one request (quick.py)
-QUICK = ON_VERCEL and not store.enabled()
+# On Vercel a request can't leave work running in the background: a drafts run happens inside one request
+# (quick.py), and so does the Notion check. The database (store.py), when set, remembers people and runs.
+QUICK = ON_VERCEL
 app = FastAPI(title="LinkedIn Idea Generator")
 
 
@@ -86,8 +87,9 @@ async def guard(request: Request, call_next):
 
 @app.api_route("/api/tick", methods=["GET", "POST"])
 def tick():
-    """Do the next steps of a drafts run or the Notion sync. The page calls it while open; the cron once a day."""
-    return worker.tick()
+    """Do the next steps of a drafts run or the Notion sync. The page calls it while open; the cron once a day.
+    Online: the daily cron makes drafts for a person whose weekly Auto is due."""
+    return quick.auto_run() if QUICK else worker.tick()
 
 
 def _loop() -> None:
@@ -215,7 +217,7 @@ def status():
                        "posting": {"days": [pipeline.WEEKDAYS[d][:3] for d in cfg["days"]], "time": cfg["linkedin_times"][0], "timezone": cfg["timezone"]}})
     active = worker.active_job()
     return {"credit": credit, "notion": notion.configured(), "profiles": people, "active_job": active["id"] if active else None,
-            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL and not QUICK, "quick": QUICK,
+            "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL and not QUICK, "quick": QUICK, "remember": store.enabled(),
             "setup": {"storage": store.enabled() or not ON_VERCEL, "pictures": bool(design.REMOTE_BROWSER) or not ON_VERCEL,
                       "files": skills.BASE.exists() and design.FONT.exists()}}
 
@@ -429,14 +431,14 @@ async function loadStatus() {
   busy = !!s.active_job;
   if (s.pillars) $('splittext').textContent = s.pillars.map(p => p.share + '% ' + p.name).join(' · ');
   const box = $('people'); box.innerHTML = '';
-  if (s.quick) {  // nothing is kept on the server: the people come from this browser
-    if (!QUICK && !running) setTimeout(() => checkNotion(false), 500);  // first look when the page opens
-    QUICK = true;
+  if (s.quick && !s.remember) {  // nothing is kept on the server: the people come from this browser
     s.profiles = Object.entries(savedPeople()).map(([h, p]) => ({slug: h, name: p.name, url: p.url, notion: p.notion, last_run: p.last_run,
       auto: {enabled: false, weekday: 0, time: '08:00', error: '', next: null}, next_mix: {},
       posting: {days: ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'], time: '09:00', timezone: 'Asia/Kolkata'}}));
   }
   if (!s.profiles.length) box.append(el('p', {className: 'muted'}, 'No one added yet. Use "Add a new person" below.'));
+  if (s.quick && !QUICK && !running) setTimeout(() => checkNotion(false), 500);  // first look when the page opens
+  QUICK = !!s.quick;
   for (const p of s.profiles) box.append(personCard(p));
   $('add').open = !s.profiles.length;
   $('addbtn').disabled = busy || running;

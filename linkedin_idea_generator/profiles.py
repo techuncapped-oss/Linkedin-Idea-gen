@@ -56,4 +56,4 @@ def save(profile: Dict[str, Any]) -> None:
 def all_profiles() -> List[Dict[str, Any]]:
     if not PROFILES.exists():
         return []
-    return [json.loads(p.read_text()) for p in sorted(PROFILES.glob("*/profile.json"))]
+    return [json.loads(p.read_text()) for p in sorted(PROFILES.glob("*/profile.json")) if not p.parent.name.startswith("_")]

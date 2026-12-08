@@ -1,15 +1,14 @@
 """
-Keeps data/ in Upstash Redis when the app runs on Vercel, whose disk is temporary (only /tmp, wiped between starts).
+Keeps data/ in Neon Postgres when the app runs on Vercel, whose disk is temporary (only /tmp, wiped between starts).
 
-Every file under data/ is one Redis key; a hash maps each path to a version, so an instance only downloads what
-another instance changed. pull() before a request, push() after it. Pictures, raw scrapes and run posts are only
-downloaded when something asks for them (ensure). Also a lock so only one instance does slow work at a time.
+Every file under data/ is one row of app_files (see prisma/schema.prisma) with a version that changes on every
+write, so a server only downloads what another server changed. pull() before a request, push() after it. Pictures,
+raw scrapes and run posts are only downloaded when something asks for them (ensure). Also a lock (app_locks) so two
+servers don't do the same slow work.
 
-Without the Redis settings (on your computer) the files just stay on disk and the lock is an in-process one.
-
-Upload your computer's data/ once with:  python -m linkedin_idea_generator.store upload
+Used on Vercel when DATABASE_URL is set. On your computer the files just stay on disk (set STORE_SYNC=1 to use the
+database there too). Upload your computer's data/ once with:  python -m linkedin_idea_generator.store upload
 """
-import base64
 import os
 import sys
 import threading
@@ -18,16 +17,10 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-import httpx
-
 from linkedin_idea_generator.config import DATA
 
-URL = (os.getenv("KV_REST_API_URL") or os.getenv("UPSTASH_REDIS_REST_URL", "")).rstrip("/")
-TOKEN = os.getenv("KV_REST_API_TOKEN") or os.getenv("UPSTASH_REDIS_REST_TOKEN", "")
-MANIFEST = "lig:manifest"
-PREFIX = "lig:file:"
-MAX_BYTES = 7_000_000  # Upstash takes at most 10 MB per request, and base64 adds a third
-PAYLOAD = 6_000_000  # per pipeline call
+DB_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL", "")
+MAX_BYTES = 20_000_000
 
 _lock = threading.RLock()
 _versions: Dict[str, str] = {}  # path -> version of the copy on this disk
@@ -35,21 +28,29 @@ _stats: Dict[str, Tuple[int, int]] = {}  # path -> (mtime_ns, size) when last pu
 _remote: Dict[str, str] = {}
 _pulled_at = 0.0
 _local_locks: Dict[str, Tuple[str, float]] = {}
+_conn = None
 
 
 def enabled() -> bool:
-    return bool(URL and TOKEN)
+    return bool(DB_URL) and (bool(os.getenv("VERCEL")) or os.getenv("STORE_SYNC") == "1")
 
 
-def _call(*commands: List[str]) -> list:
-    r = httpx.post(f"{URL}/pipeline", json=[list(c) for c in commands], headers={"Authorization": f"Bearer {TOKEN}"}, timeout=60)
-    if r.status_code >= 400:
-        raise RuntimeError(f"Redis storage failed ({r.status_code}): {r.text[:200]}")
-    out = r.json()
-    for x in out:
-        if x.get("error"):
-            raise RuntimeError(f"Redis storage failed: {x['error'][:200]}")
-    return [x.get("result") for x in out]
+def _sql(query: str, params: tuple = (), fetch: bool = True) -> list:
+    """Run one statement on a connection kept open between requests (reopened if it dropped)."""
+    global _conn
+    import psycopg
+    with _lock:
+        for attempt in (1, 2):
+            try:
+                if _conn is None or _conn.closed:
+                    _conn = psycopg.connect(DB_URL, autocommit=True, prepare_threshold=None, connect_timeout=15)
+                cur = _conn.execute(query, params)
+                return cur.fetchall() if fetch and cur.description else []
+            except psycopg.OperationalError:
+                _conn = None
+                if attempt == 2:
+                    raise
+    return []
 
 
 def _rel(path: Path) -> str:
@@ -61,30 +62,27 @@ def _lazy(rel: str) -> bool:
     return ("visuals" in parts and rel.endswith((".png", ".gif", ".html"))) or "raw" in parts or parts[-1] == "posts.json"
 
 
-def _write(rel: str, b64: str, version: str) -> None:
+def _write(rel: str, data: bytes, version: str) -> None:
     path = DATA / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(base64.b64decode(b64))
+    path.write_bytes(data)
     st = path.stat()
     _versions[rel], _stats[rel] = version, (st.st_mtime_ns, st.st_size)
 
 
 def pull(max_age: float = 3.0) -> None:
-    """Download what other instances changed (at most every max_age seconds)."""
+    """Download what other servers changed (at most every max_age seconds)."""
     global _pulled_at, _remote
     if not enabled():
         return
     with _lock:
         if time.time() - _pulled_at < max_age:
             return
-        flat = _call(["HGETALL", MANIFEST])[0] or []
-        remote = dict(zip(flat[::2], flat[1::2]))
+        remote = dict(_sql("SELECT path, version FROM app_files"))
         want = [p for p, v in remote.items() if _versions.get(p) != v and not _lazy(p)]
-        for i in range(0, len(want), 10):
-            batch = want[i:i + 10]
-            for rel, val in zip(batch, _call(*[["GET", PREFIX + p] for p in batch])):
-                if val is not None:
-                    _write(rel, val, remote[rel])
+        for i in range(0, len(want), 50):
+            for rel, data, version in _sql("SELECT path, data, version FROM app_files WHERE path = ANY(%s)", (want[i:i + 50],)):
+                _write(rel, bytes(data), version)
         _remote, _pulled_at = remote, time.time()
 
 
@@ -97,9 +95,9 @@ def ensure(path: Path) -> bool:
         rel = _rel(path)
         version = _remote.get(rel)
         if version and (_versions.get(rel) != version or not path.exists()):
-            val = _call(["GET", PREFIX + rel])[0]
-            if val is not None:
-                _write(rel, val, version)
+            rows = _sql("SELECT data, version FROM app_files WHERE path = %s", (rel,))
+            if rows:
+                _write(rel, bytes(rows[0][0]), rows[0][1])
     return path.exists()
 
 
@@ -108,18 +106,6 @@ def push() -> None:
     if not enabled() or not DATA.exists():
         return
     with _lock:
-        commands: List[List[str]] = []
-        done: List[Tuple[str, str, Tuple[int, int]]] = []
-        size = 0
-
-        def flush() -> None:
-            nonlocal commands, done, size
-            if commands:
-                _call(*commands)
-                for rel, version, stat in done:
-                    _versions[rel], _stats[rel], _remote[rel] = version, stat, version
-            commands, done, size = [], [], 0
-
         for f in DATA.rglob("*"):
             if not f.is_file():
                 continue
@@ -132,14 +118,11 @@ def push() -> None:
                 print(f"store: {rel} is too big to keep ({st.st_size // 1_000_000} MB)", file=sys.stderr)
                 _stats[rel] = stat
                 continue
-            b64 = base64.b64encode(f.read_bytes()).decode()
-            if size + len(b64) > PAYLOAD:
-                flush()
             version = uuid.uuid4().hex
-            commands += [["SET", PREFIX + rel, b64], ["HSET", MANIFEST, rel, version]]
-            done.append((rel, version, stat))
-            size += len(b64)
-        flush()
+            _sql("INSERT INTO app_files (path, data, version, updated_at) VALUES (%s, %s, %s, now()) "
+                 "ON CONFLICT (path) DO UPDATE SET data = EXCLUDED.data, version = EXCLUDED.version, updated_at = now()",
+                 (rel, f.read_bytes(), version), fetch=False)
+            _versions[rel], _stats[rel], _remote[rel] = version, stat, version
 
 
 def remove(path: Path) -> None:
@@ -149,7 +132,7 @@ def remove(path: Path) -> None:
         return
     with _lock:
         rel = _rel(path)
-        _call(["DEL", PREFIX + rel], ["HDEL", MANIFEST, rel])
+        _sql("DELETE FROM app_files WHERE path = %s", (rel,), fetch=False)
         for d in (_versions, _stats, _remote):
             d.pop(rel, None)
 
@@ -166,7 +149,10 @@ def acquire(name: str, ttl_s: int) -> Optional[str]:
                 return None
             _local_locks[name] = (token, time.time() + ttl_s)
             return token
-    return token if _call(["SET", f"lig:lock:{name}", token, "NX", "EX", str(ttl_s)])[0] == "OK" else None
+    rows = _sql("INSERT INTO app_locks (name, token, expires_at) VALUES (%s, %s, now() + make_interval(secs => %s)) "
+                "ON CONFLICT (name) DO UPDATE SET token = EXCLUDED.token, expires_at = EXCLUDED.expires_at "
+                "WHERE app_locks.expires_at < now() RETURNING token", (name, token, ttl_s))
+    return token if rows else None
 
 
 def release(name: str, token: str) -> None:
@@ -175,14 +161,14 @@ def release(name: str, token: str) -> None:
             if _local_locks.get(name, ("",))[0] == token:
                 _local_locks.pop(name, None)
         return
-    _call(["EVAL", "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end",
-           "1", f"lig:lock:{name}", token])
+    _sql("DELETE FROM app_locks WHERE name = %s AND token = %s", (name, token), fetch=False)
 
 
 if __name__ == "__main__":
     if sys.argv[1:] != ["upload"]:
         sys.exit("Usage: python -m linkedin_idea_generator.store upload")
-    if not enabled():
-        sys.exit("Set KV_REST_API_URL and KV_REST_API_TOKEN (from the Upstash storage in Vercel) first")
+    if not DB_URL:
+        sys.exit("Set DATABASE_URL (the Neon connection string) in .env first")
+    os.environ["STORE_SYNC"] = "1"
     push()
     print(f"Uploaded {len(_versions)} files from {DATA}")
