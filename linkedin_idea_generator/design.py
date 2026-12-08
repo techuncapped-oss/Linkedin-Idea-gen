@@ -14,6 +14,7 @@ import json
 import mimetypes
 import os
 import re
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -218,15 +219,6 @@ def page_html(slug: str, design: Dict[str, Any]) -> str:
 REMOTE_BROWSER = os.getenv("BROWSER_WS_ENDPOINT", "")
 
 
-def _browser(p):
-    if REMOTE_BROWSER:
-        return p.chromium.connect_over_cdp(REMOTE_BROWSER, timeout=60000)
-    try:
-        return p.chromium.launch(channel="chrome")
-    except Exception:  # no Chrome installed: Playwright's own Chromium (python -m playwright install chromium)
-        return p.chromium.launch()
-
-
 def _inline_files(html: str) -> str:
     """file:// links (font, photo) as data: URIs, since a hosted browser can't read this server's disk."""
     def data_uri(m: "re.Match") -> str:
@@ -238,30 +230,100 @@ def _inline_files(html: str) -> str:
     return re.sub(r"file://[^\"')\s]+", data_uri, html)
 
 
-def _open(p, html_path: Path, scale: float):
-    b = _browser(p)
-    page = b.new_page(viewport={"width": W, "height": H}, device_scale_factor=scale)
-    if REMOTE_BROWSER:
-        page.set_content(_inline_files(html_path.read_text()), wait_until="load", timeout=60000)
-    else:
-        page.goto(html_path.as_uri())
-    page.evaluate("document.fonts.ready")
+class _CdpPage:
+    """A page in the hosted browser, driven over the Chrome DevTools Protocol directly. (Playwright needs its own
+    driver program, which Vercel's Python servers can't run.)"""
+
+    def __init__(self, html: str, scale: float):
+        import ssl
+        import certifi
+        from websockets.sync.client import connect
+        tls = ssl.create_default_context(cafile=certifi.where()) if REMOTE_BROWSER.startswith("wss:") else None
+        self.ws = connect(REMOTE_BROWSER, max_size=None, open_timeout=60, close_timeout=5, ssl=tls)
+        self.n, self.session = 0, None
+        self.target = self.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+        self.session = self.call("Target.attachToTarget", {"targetId": self.target, "flatten": True})["sessionId"]
+        self.call("Emulation.setDeviceMetricsOverride", {"width": W, "height": H, "deviceScaleFactor": scale, "mobile": False})
+        self.call("Page.enable")
+        frame = self.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+        self.call("Page.setDocumentContent", {"frameId": frame, "html": html})
+
+    def call(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 60) -> Dict[str, Any]:
+        self.n += 1
+        msg: Dict[str, Any] = {"id": self.n, "method": method, "params": params or {}}
+        if self.session:
+            msg["sessionId"] = self.session
+        self.ws.send(json.dumps(msg))
+        while True:
+            reply = json.loads(self.ws.recv(timeout=timeout))
+            if reply.get("id") == self.n:
+                if "error" in reply:
+                    raise RuntimeError(f"Browser: {method} failed: {reply['error'].get('message', reply['error'])}")
+                return reply.get("result", {})
+
+    def evaluate(self, expression: str) -> Any:
+        out = self.call("Runtime.evaluate", {"expression": expression, "returnByValue": True, "awaitPromise": True})
+        if out.get("exceptionDetails"):
+            raise RuntimeError(f"Browser: {expression} failed: {out['exceptionDetails'].get('text', '')}")
+        return out.get("result", {}).get("value")
+
+    def shot(self) -> bytes:
+        out = self.call("Page.captureScreenshot", {"format": "png", "clip": {"x": 0, "y": 0, "width": W, "height": H, "scale": 1}})
+        return base64.b64decode(out["data"])
+
+    def close(self) -> None:
+        try:
+            self.session = None
+            self.call("Target.closeTarget", {"targetId": self.target}, timeout=10)
+        except Exception:
+            pass
+        self.ws.close()
+
+
+class _PlaywrightPage:
+    """A page in Chrome on this computer, through Playwright."""
+
+    def __init__(self, html_path: Path, scale: float):
+        from playwright.sync_api import sync_playwright
+        self.pw = sync_playwright().start()
+        try:
+            self.browser = self.pw.chromium.launch(channel="chrome")
+        except Exception:  # no Chrome installed: Playwright's own Chromium (python -m playwright install chromium)
+            self.browser = self.pw.chromium.launch()
+        self.page = self.browser.new_page(viewport={"width": W, "height": H}, device_scale_factor=scale)
+        self.page.goto(html_path.as_uri())
+
+    def evaluate(self, expression: str) -> Any:
+        return self.page.evaluate(expression)
+
+    def shot(self) -> bytes:
+        return self.page.screenshot(clip={"x": 0, "y": 0, "width": W, "height": H})
+
+    def close(self) -> None:
+        self.browser.close()
+        self.pw.stop()
+
+
+@contextmanager
+def _page(html_path: Path, scale: float):
+    """The design open in a browser (the hosted one if set), fonts and images loaded."""
+    page = _CdpPage(_inline_files(html_path.read_text()), scale) if REMOTE_BROWSER else _PlaywrightPage(html_path, scale)
     try:
-        page.wait_for_function("[...document.images].every(i => i.complete)", timeout=8000)
-    except Exception:
-        pass  # a slow logo is not worth failing for
-    return b, page
+        page.evaluate("document.fonts.ready")
+        # wait up to 8 seconds for images; a slow logo is not worth failing for
+        page.evaluate("Promise.race([Promise.all([...document.images].map(i => i.complete ? 0 : new Promise(r => { i.onload = i.onerror = r; }))),"
+                      " new Promise(r => setTimeout(r, 8000))])")
+        yield page
+    finally:
+        page.close()
 
 
 def render_png(html_path: Path, out: Path) -> List[str]:
     """Render the page to a PNG and return any layout problems found."""
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b, page = _open(p, html_path, 2)
+    with _page(html_path, 2) as page:
         page.evaluate("window.__seek(0)")
         problems = page.evaluate("window.__problems()")
-        page.screenshot(path=str(out), clip={"x": 0, "y": 0, "width": W, "height": H})
-        b.close()
+        out.write_bytes(page.shot())
     return problems
 
 
@@ -272,11 +334,9 @@ def render_gif(html_path: Path, out: Path, mode: str = "ambient", loop_ms: int =
     """Render a looping GIF: "ambient" (the whole picture with its motion, one seamless loop) or "build" (elements
     marked data-step appear one after another). Returns the number of frames."""
     from PIL import Image
-    from playwright.sync_api import sync_playwright
     frames: List[Tuple[bytes, int]] = []
-    with sync_playwright() as p:
-        b, page = _open(p, html_path, 0.75)
-        shot = lambda: page.screenshot(clip={"x": 0, "y": 0, "width": W, "height": H})
+    with _page(html_path, 0.75) as page:
+        shot = page.shot
         steps = int(page.evaluate("window.__steps()")) if mode == "build" else 0
         if steps:
             page.evaluate("window.__seek(0)")
@@ -294,7 +354,6 @@ def render_gif(html_path: Path, out: Path, mode: str = "ambient", loop_ms: int =
             for i in range(n):
                 page.evaluate(f"window.__seek({i * loop_ms / n})")
                 frames.append((shot(), FRAME_MS))
-        b.close()
     images = [Image.open(io.BytesIO(png)).convert("RGB") for png, _ in frames]
     # one shared palette from a strip of several frames keeps colours steady (no flicker) and the file small
     sample = Image.new("RGB", (images[0].width, images[0].height * 3))
