@@ -27,7 +27,7 @@ def run(url: str, days: int = 7, niche_in: Optional[Dict[str, Any]] = None, hist
         log: Callable[[str], None] = print) -> Dict[str, Any]:
     deadline = time.time() + BUDGET_S
     handle = profiles.handle_from_url(url)
-    profile = next((p for p in profiles.all_profiles() if profiles.handle_from_url(p["linkedin_url"]) == handle), None) or profiles.create(url)
+    profile = next((p for p in profiles.all_profiles() if profiles.handle_from_url(p["linkedin_url"]) == handle), None) or profiles.create_unique(url)
     slug = profile["slug"]
     if niche_in and niche_in.get("founder"):
         niche.save(slug, niche_in)

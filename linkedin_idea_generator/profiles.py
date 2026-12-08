@@ -42,6 +42,15 @@ def create(linkedin_url: str, slug: Optional[str] = None, name: str = "") -> Dic
     return profile
 
 
+def create_unique(linkedin_url: str) -> Dict[str, Any]:
+    """create(), with "-2", "-3"… added to the short name if another person already has it."""
+    base = _slug(handle_from_url(linkedin_url))
+    slug, k = base, 2
+    while (folder(slug) / "profile.json").exists():
+        slug, k = f"{base}-{k}", k + 1
+    return create(linkedin_url, slug=slug)
+
+
 def get(slug: str) -> Dict[str, Any]:
     path = folder(slug) / "profile.json"
     if not path.exists():

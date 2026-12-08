@@ -124,7 +124,7 @@ def _job_step(job: Dict[str, Any], allow_heavy: bool) -> str:
     if stage == "start":
         profile = _profile_for(job["url"])
         if not profile:
-            profile = profiles.create(job["url"])
+            profile = profiles.create_unique(job["url"])
             log("New person: reading their LinkedIn profile and recent posts…")
         job["profile"], job["name"] = profile["slug"], profile.get("name") or profile["slug"]
         n = _read(niche.niche_path(profile["slug"]), None)
