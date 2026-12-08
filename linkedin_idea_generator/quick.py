@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from linkedin_idea_generator import approvals, collect, niche, notion, pillars, pipeline, profiles, store
+from linkedin_idea_generator import approvals, collect, design, niche, notion, pillars, pipeline, profiles, store
 from linkedin_idea_generator.apify import run_actor
 from linkedin_idea_generator.config import settings
 
@@ -42,6 +42,9 @@ def run(url: str, days: int = 7, niche_in: Optional[Dict[str, Any]] = None, hist
     profile = profiles.get(slug)
     n = niche.load(profile, plan=not settings.fast)
     name = n["founder"]["name"]
+    if not profile.get("name"):  # e.g. a niche the browser remembered: the person was never named
+        profile["name"] = name
+        profiles.save(profile)
 
     names = pillars.names(n)
     past = pillars.history(slug, names)  # saved runs; the browser's count when nothing is saved
@@ -71,9 +74,9 @@ def run(url: str, days: int = 7, niche_in: Optional[Dict[str, Any]] = None, hist
 
 def sync(pictures_note: bool = False, slug: str = "", name: str = "") -> Dict[str, Any]:
     """The Notion check in one request, for every board under the parent page (or only one person's: slug or name):
-    Text Only cards in In Progress move to Review and Approved cards get the next posting slot. Pictures need the
-    person's brand files, which only the app on your computer has, so cards waiting for one are only counted
-    (pictures_note: say so in the log)."""
+    Text Only cards in In Progress move to Review, Approved cards get the next posting slot, and, when a hosted
+    browser is set up (BROWSER_WS_ENDPOINT), one Graphic or GIF card gets its picture. Without one, cards waiting for a
+    picture are only counted (pictures_note: say so in the log)."""
     tz = ZoneInfo(approvals.DEFAULT_SCHEDULE["timezone"])
     stamp = datetime.now(tz).strftime("%d %b %H:%M")
     log: List[str] = []
@@ -85,6 +88,7 @@ def sync(pictures_note: bool = False, slug: str = "", name: str = "") -> Dict[st
     else:
         boards = [(n, ids) for n, ids in notion.all_workspaces() if not (slug or name) or n == name]
     only_one = bool(slug or name)
+    made_picture = False
     slug_wanted = slug
     for name, ids in boards:
         slug = known.get(ids["page_id"].replace("-", ""))
@@ -96,9 +100,16 @@ def sync(pictures_note: bool = False, slug: str = "", name: str = "") -> Dict[st
         lines: List[str] = []
         try:
             _, waiting = approvals.scan(slug, lines.append)
-            if waiting and pictures_note:
-                lines.append(f"{len(waiting)} card(s) waiting for a picture. Pictures are made by the app on your computer, "
-                             "which has the brand files: open it and it picks them up.")
+            if waiting and design.REMOTE_BROWSER and not made_picture:
+                page, redesign = waiting[0]  # one picture per check keeps it inside Vercel's 5 minutes
+                approvals.make_visual(profiles.get(slug), page, lines.append, redesign)
+                made_picture = True
+                if len(waiting) > 1:
+                    lines.append(f"{len(waiting) - 1} more card(s) waiting for a picture: the next checks make them.")
+            elif waiting and pictures_note and not design.REMOTE_BROWSER:
+                lines.append(f"{len(waiting)} Graphic or GIF card(s) in In Progress or Re-design are waiting for a picture. "
+                             "Pictures can't be made online until a hosted browser is set up (BROWSER_WS_ENDPOINT); "
+                             "the app on your computer makes them.")
             if only_one and not lines:
                 lines.append("Nothing to do: no Text Only cards in In Progress and nothing in Approved.")
         except Exception as e:  # keep checking the other boards

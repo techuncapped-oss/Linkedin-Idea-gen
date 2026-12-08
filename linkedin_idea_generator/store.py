@@ -110,6 +110,8 @@ def push() -> None:
             if not f.is_file():
                 continue
             rel = f.relative_to(DATA).as_posix()
+            if rel.startswith("profiles/_"):
+                continue  # a board the Notion check only looked at, not a person to keep
             st = f.stat()
             stat = (st.st_mtime_ns, st.st_size)
             if _stats.get(rel) == stat:
