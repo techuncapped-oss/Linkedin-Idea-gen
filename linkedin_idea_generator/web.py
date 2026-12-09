@@ -18,15 +18,16 @@ import secrets
 import threading
 import time
 import traceback
+from html import escape as html_escape
 from typing import Any, Dict, Optional
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
-from linkedin_idea_generator import approvals, design, niche, notion, pillars, pipeline, profiles, quick, skills, store, worker
+from linkedin_idea_generator import approvals, design, linkedin, niche, notion, pillars, pipeline, profiles, quick, skills, store, worker
 from linkedin_idea_generator.config import settings
 
 PORT = 8765
@@ -63,7 +64,9 @@ async def guard(request: Request, call_next):
     """Ask for APP_USERNAME (any, if not set) and APP_PASSWORD; the cron may call /api/tick with CRON_SECRET instead. On Vercel the
     password is required, since anyone with the link could otherwise spend the API credit. Keeps data/ in sync."""
     cron = request.url.path == "/api/tick" and _cron_ok(request)
-    if not cron:
+    # Open without the password: the LinkedIn timer (only posts cards that are due) and the signed connect links.
+    public = request.url.path == "/api/linkedin/tick" or request.url.path.startswith("/linkedin/")
+    if not (cron or public):
         if ON_VERCEL and not PASSWORD:
             return HTMLResponse("Set APP_PASSWORD in the Vercel project's environment variables, then redeploy.", 503)
         if PASSWORD and not _password_ok(request):
@@ -90,6 +93,51 @@ def tick():
     """Do the next steps of a drafts run or the Notion sync. The page calls it while open; the cron once a day.
     Online: the daily cron makes drafts for a person whose weekly Auto is due."""
     return quick.auto_run() if QUICK else worker.tick()
+
+
+_li_tick = {"at": 0.0, "out": None}
+
+
+@app.api_route("/api/linkedin/tick", methods=["GET", "POST"])
+def linkedin_tick():
+    """The timer (every few minutes): schedule approved cards and post the due ones on LinkedIn, for connected people."""
+    if time.time() - _li_tick["at"] < 60:  # called more often than this does nothing new
+        return _li_tick["out"]
+    _li_tick["at"] = time.time()
+    try:
+        _li_tick["out"] = linkedin.tick()
+    except Exception as e:
+        traceback.print_exc()
+        _li_tick["out"] = {"error": worker.friendly(e)}
+    return _li_tick["out"]
+
+
+def _note(title: str, text: str, ok: bool = True) -> HTMLResponse:
+    return HTMLResponse(f"""<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><title>LinkedIn</title>
+<body style="font:17px/1.5 -apple-system,sans-serif;max-width:520px;margin:12vh auto;padding:0 16px;background:#f6f5f2;color:#151514">
+<h2 style="color:{'#0f7a55' if ok else '#b42318'}">{html_escape(title)}</h2><p>{html_escape(text)}</p></body>""", 200 if ok else 400)
+
+
+@app.get("/linkedin/connect/{slug}")
+def linkedin_connect(slug: str, sig: str = ""):
+    """The link the person opens: it sends them to LinkedIn to allow posting."""
+    if not linkedin.connect_ok(slug, sig) or not (profiles.folder(slug) / "profile.json").exists():
+        return _note("This link doesn't work", "Ask for a new connect link from the LinkedIn Idea Generator.", ok=False)
+    return RedirectResponse(linkedin.auth_url(slug))
+
+
+@app.get("/linkedin/callback")
+def linkedin_callback(code: str = "", state: str = "", error: str = "", error_description: str = ""):
+    if error:
+        return _note("LinkedIn was not connected", error_description or error, ok=False)
+    try:
+        p = linkedin.finish_connect(code, state)
+    except Exception as e:
+        traceback.print_exc()
+        return _note("LinkedIn was not connected", str(e), ok=False)
+    who = p["linkedin"].get("name") or "your account"
+    return _note("LinkedIn connected", f"Approved posts for {p.get('name') or p['slug']} will now go out on LinkedIn as {who} at their scheduled time. "
+                 f"This sign-in lasts until {linkedin.status(p).get('expires')}. You can close this tab.")
 
 
 def _loop() -> None:
@@ -247,7 +295,9 @@ def status():
                        "auto": {"enabled": a["enabled"], "weekday": a["weekday"], "time": a["time"], "error": a.get("last_error", ""),
                                 "next": nxt.strftime("%a %d %b, %H:%M") if nxt else None},
                        "next_mix": _next_mix(p),
-                       "posting": {"days": [pipeline.WEEKDAYS[d][:3] for d in cfg["days"]], "time": cfg["linkedin_times"][0], "timezone": cfg["timezone"]}})
+                       "posting": {"days": [pipeline.WEEKDAYS[d][:3] for d in cfg["days"]], "timezone": cfg["timezone"],
+                                   "time": cfg["linkedin_times"][0] + (f"–{cfg['linkedin_times'][-1]}" if len(cfg["linkedin_times"]) > 1 else "")},
+                       "linkedin": linkedin.status(p)})
     active = worker.active_job()
     return {"credit": credit, "notion": notion.configured(), "profiles": people, "active_job": active["id"] if active else None,
             "pillars": [{"name": x["name"], "share": round(x["share"] * 100)} for x in pillars.PILLARS], "drive": ON_VERCEL and not QUICK, "quick": QUICK, "remember": store.enabled(),
@@ -427,7 +477,7 @@ a { color: var(--accent); }
       <div class="how-step"><div class="num">2</div><div><b>Check it in Review.</b> Edit the post text right in the card if you want.
         <p>Picture not right? Type what to change in the card's <b>Design Notes</b> field and drag it to <b>Re-design</b>. A new version comes back to Review.</p></div></div>
       <div class="how-step"><div class="num">3</div><div><b>Approve:</b> drag it to <b>Approved</b>.
-        <p>It gets the next free posting day and moves to Scheduled (see the Calendar tab). On that day post it on LinkedIn, then drag it to Published.</p></div></div>
+        <p>It gets the next free posting day and moves to Scheduled (see the Calendar tab). On that day post it on LinkedIn, then drag it to Published. If the person's LinkedIn is connected, the app posts it at that time itself and moves it to Published.</p></div></div>
     </div>
   </section>
 
@@ -603,6 +653,19 @@ function personCard(p) {
   if (p.auto.enabled) line.append(el('span', {className: 'ok'}, 'Auto is on. '), document.createTextNode('Next drafts: ' + p.auto.next + '. The app must be open (if it was closed at that time, it runs as soon as you open it).'));
   else line.append(document.createTextNode('Auto is off. Drafts are only made when you click "Make drafts now".'));
   card.append(line);
+  const li = p.linkedin || {};
+  if (li.configured) {
+    const lrow = el('div', {className: 'status-line muted row'});
+    if (li.connected && !li.expired) lrow.append(el('span', {className: 'ok'}, 'LinkedIn connected' + (li.name ? ' as ' + li.name : '') + '. '),
+      document.createTextNode('Scheduled posts go out on LinkedIn automatically at their time. Sign-in lasts until ' + li.expires + (li.days_left < 8 ? ': reconnect soon.' : '.')));
+    else lrow.append(el('span', {className: li.expired ? 'err' : ''}, li.expired ? 'LinkedIn sign-in has expired: posts are not going out. ' : 'LinkedIn not connected: post Scheduled cards yourself. '));
+    const full = location.origin + li.connect;
+    const go = el('a', {className: 'btn ghost', href: full, target: '_blank', rel: 'noopener'}, li.connected ? 'Reconnect LinkedIn' : 'Connect LinkedIn');
+    const copy = el('button', {className: 'btn ghost', type: 'button'}, 'Copy link for ' + (p.name || 'them').split(' ')[0]);
+    copy.onclick = async () => { try { await navigator.clipboard.writeText(full); copy.textContent = 'Link copied'; } catch (e) { prompt('Send this link:', full); } };
+    lrow.append(go, copy);
+    card.append(lrow);
+  }
   return card;
 }
 

@@ -1,0 +1,13 @@
+# Every 10 minutes: post the Scheduled Notion cards whose time has come on the person's LinkedIn
+# (Vercel's free plan only runs its own timer once a day). GitHub may start a run a few minutes late.
+name: LinkedIn timer
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - run: curl -fsS --max-time 300 https://linkedin-idea-gen.vercel.app/api/linkedin/tick

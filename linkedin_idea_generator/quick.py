@@ -15,7 +15,7 @@ from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from linkedin_idea_generator import approvals, collect, design, niche, notion, pillars, pipeline, profiles, store
+from linkedin_idea_generator import approvals, collect, design, linkedin, niche, notion, pillars, pipeline, profiles, store
 from linkedin_idea_generator.apify import run_actor
 from linkedin_idea_generator.config import settings
 
@@ -120,6 +120,15 @@ def sync(pictures_note: bool = False, slug: str = "", name: str = "") -> Dict[st
             shutil.rmtree(profiles.folder(slug), ignore_errors=True)
         if lines:
             log = [f"{stamp} · {name}"] + lines + log
+    if linkedin.configured():  # cards whose time has come go out on LinkedIn (connected people only)
+        posted: List[str] = []
+        try:
+            linkedin.publish_due(posted.append, slug=slug_wanted if one else "")
+        except Exception as e:
+            from linkedin_idea_generator.worker import friendly
+            posted.append(f"LinkedIn: {friendly(e)}")
+        if posted:
+            log = [f"{stamp} · LinkedIn"] + posted + log
     if only_one and not boards:
         log = [f"{stamp} · {name or slug_wanted}", "No Notion board yet: click Make drafts now first."]
     return {"last": datetime.now(tz).isoformat(timespec="seconds"), "running": False, "log": log, "current": "", "every_minutes": 2}

@@ -326,7 +326,8 @@ def _due(profile: Dict[str, Any], page: Dict[str, Any], redesign: bool) -> bool:
 
 def plan_slots(pages: List[Dict[str, Any]], taken: set, cfg: Dict[str, Any], today: date) -> List[Tuple[Dict[str, Any], datetime]]:
     """Oldest approval first: each card gets the earliest free LinkedIn slot on an allowed weekday, preferring its
-    pillar's days (e.g. Authority on Wednesdays). One post per day."""
+    pillar's days (e.g. Authority on Wednesdays). One post per day; with several linkedin_times the day picks one, so
+    posts on nearby days go out at different times."""
     tz = ZoneInfo(cfg["timezone"])
     out = []
     for page in sorted(pages, key=lambda p: p.get("created_time", "")):
@@ -336,7 +337,8 @@ def plan_slots(pages: List[Dict[str, Any]], taken: set, cfg: Dict[str, Any], tod
             day = today + timedelta(days=cfg["start_offset_days"])
             for _ in range(cfg["horizon_days"]):
                 if day.weekday() in cfg["days"] and day.weekday() in days and not any(k[1] == day.isoformat() for k in taken):
-                    t = cfg["linkedin_times"][0]
+                    times = cfg["linkedin_times"]
+                    t = times[day.toordinal() * 5 % len(times)]  # steps through the times in a shuffled order
                     hh, mm = map(int, t.split(":"))
                     slot = datetime.combine(day, time(hh, mm), tzinfo=tz)
                     taken.add(("LinkedIn", day.isoformat(), t))
