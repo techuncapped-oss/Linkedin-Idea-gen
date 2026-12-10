@@ -71,7 +71,8 @@ async def guard(request: Request, call_next):
             return HTMLResponse("Set APP_PASSWORD in the Vercel project's environment variables, then redeploy.", 503)
         if PASSWORD and not _password_ok(request):
             return Response("Password needed", 401, {"WWW-Authenticate": 'Basic realm="LinkedIn Idea Generator"'})
-    if store.enabled():
+    # The LinkedIn timer reads only the few rows it needs (linkedin.tick), not everything.
+    if store.enabled() and request.url.path != "/api/linkedin/tick":
         try:
             store.pull()
         except Exception:
@@ -100,7 +101,7 @@ _li_tick = {"at": 0.0, "out": None}
 
 @app.api_route("/api/linkedin/tick", methods=["GET", "POST"])
 def linkedin_tick():
-    """The timer (once a day): schedule approved cards and post the due ones on LinkedIn, for connected people."""
+    """The timer (every 10 minutes): schedule approved cards and post the due ones on LinkedIn, for connected people."""
     if time.time() - _li_tick["at"] < 60:  # called more often than this does nothing new
         return _li_tick["out"]
     _li_tick["at"] = time.time()

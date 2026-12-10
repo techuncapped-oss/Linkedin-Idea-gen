@@ -16,7 +16,7 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-from linkedin_idea_generator import profiles
+from linkedin_idea_generator import profiles, store
 
 DEFAULT = {
     "name": "", "first_name": "", "title": "", "company": "", "website": "", "handle": "",
@@ -59,7 +59,7 @@ def tone_examples(slug: str) -> str:
 
 def avatar(slug: str) -> Path:
     path = folder(slug) / "avatar.jpg"
-    return path if path.exists() else None
+    return path if store.ensure(path) else None
 
 
 def references(slug: str, limit: int = 4) -> List[Tuple[str, str]]:
@@ -67,6 +67,7 @@ def references(slug: str, limit: int = 4) -> List[Tuple[str, str]]:
     file extension) contribute their last, complete frame; everything is shrunk to a light JPEG."""
     from PIL import Image
     out = []
+    store.ensure_folder(folder(slug) / "references")
     files = [p for p in sorted((folder(slug) / "references").glob("*")) if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".gif")]
     for p in files[:limit]:
         im = Image.open(p)

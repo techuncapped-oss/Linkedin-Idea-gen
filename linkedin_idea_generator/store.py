@@ -11,6 +11,7 @@ the Vercel Neon integration still sets DATABASE_URL. The tables are made on firs
 database there too). Upload your computer's data/ once with:  python -m linkedin_idea_generator.store upload
 """
 import os
+import re
 import sys
 import threading
 import time
@@ -64,7 +65,8 @@ def _rel(path: Path) -> str:
 
 def _lazy(rel: str) -> bool:
     parts = rel.split("/")
-    return ("visuals" in parts and rel.endswith((".png", ".gif", ".html"))) or "raw" in parts or parts[-1] == "posts.json"
+    image = rel.lower().endswith((".png", ".gif", ".html", ".jpg", ".jpeg"))
+    return (image and ("visuals" in parts or "brand" in parts)) or "raw" in parts or parts[-1] == "posts.json"
 
 
 def _keep(rel: str) -> bool:
@@ -104,18 +106,40 @@ def pull(max_age: float = 3.0) -> None:
 
 
 def ensure(path: Path) -> bool:
-    """Make sure a lazily stored file is on this disk. Returns whether it exists."""
+    """Make sure the newest copy of one file is on this disk (one small query, data only if it changed). Returns
+    whether it exists."""
     if not enabled():
         return path.exists()
-    pull()
     with _lock:
         rel = _rel(path)
-        version = _remote.get(rel)
-        if version and (_versions.get(rel) != version or not path.exists()):
-            rows = _sql("SELECT data, version FROM app_files WHERE path = %s", (rel,))
-            if rows:
-                _write(rel, bytes(rows[0][0]), rows[0][1])
+        if path.exists() and time.time() - _pulled_at < 3.0 and rel in _remote and _versions.get(rel) == _remote[rel]:
+            return True
+        have = _versions.get(rel) if path.exists() else None
+        rows = _sql("SELECT data, version FROM app_files WHERE path = %s AND version IS DISTINCT FROM %s", (rel, have))
+        if rows:
+            _write(rel, bytes(rows[0][0]), rows[0][1])
+            _remote[rel] = rows[0][1]
     return path.exists()
+
+
+def pull_matching(regex: str) -> None:
+    """Download only the files whose path matches regex and that changed since this server had them, in one query.
+    The LinkedIn timer uses this instead of pull(): a tick with nothing due reads just the people's profile rows."""
+    if not enabled():
+        return
+    with _lock:
+        known = [(p, v) for p, v in _versions.items() if (DATA / p).exists()]
+        rows = _sql("SELECT path, data, version FROM app_files WHERE path ~ %s AND (path, version) NOT IN "
+                    "(SELECT * FROM unnest(%s::text[], %s::text[]))", (regex, [p for p, _ in known], [v for _, v in known]))
+        for rel, data, version in rows:
+            _write(rel, bytes(data), version)
+            _remote[rel] = version
+
+
+def ensure_folder(folder: Path) -> None:
+    """Make sure every stored file under folder (e.g. brand/references) is on this disk."""
+    if enabled():
+        pull_matching("^" + re.escape(_rel(folder).rstrip("/") + "/"))
 
 
 def push() -> None:

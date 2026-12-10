@@ -2,7 +2,7 @@
 Posts Scheduled cards on the person's own LinkedIn at their time.
 
 LinkedIn's API can't make drafts or scheduled posts (a new post must be PUBLISHED), so the app keeps the schedule
-itself: a timer calls /api/linkedin/tick once a day and every card whose time has come is posted, text plus
+itself: a timer calls /api/linkedin/tick every 10 minutes and every card whose time has come is posted, text plus
 its picture or GIF, then moved to Published with the post's link.
 
 Setup, once:
@@ -31,7 +31,7 @@ APP_URL = os.getenv("APP_URL") or ("https://linkedin-idea-gen.vercel.app" if os.
 REDIRECT = APP_URL.rstrip("/") + "/linkedin/callback"
 SCOPES = "openid profile w_member_social"
 API = "https://api.linkedin.com"
-LATE_LIMIT = timedelta(hours=25)  # a card found later than this (timer was down) goes back to Approved for a new slot; the timer runs once a day
+LATE_LIMIT = timedelta(hours=3)  # a card found later than this (timer was down) goes back to Approved for a new slot
 POSTED_FILE = "linkedin_posts.json"
 _version: Dict[str, str] = {}
 
@@ -197,12 +197,13 @@ def _when(page: Dict[str, Any]) -> Optional[datetime]:
 def _picture(profile: Dict[str, Any], page: Dict[str, Any]) -> Optional[tuple]:
     """(bytes, alt text) of the card's newest picture, or None."""
     folder = approvals._folder(profile, page)
+    store.ensure(folder / "meta.json")
     meta = approvals._meta(folder)
     if meta.get("status") != "ready" or not meta.get("file") or not approvals.ensure_picture(folder / meta["file"]):
         return None
     alt = ""
     spec = folder / f"v{meta.get('version', 1)}.json"
-    if spec.exists():
+    if store.ensure(spec):
         alt = (json.loads(spec.read_text()).get("design") or {}).get("alt_text", "")
     return (folder / meta["file"]).read_bytes(), alt
 
@@ -217,23 +218,32 @@ def publish_due(log: Callable[[str], None] = print, slug: str = "") -> int:
     """Post every Scheduled card whose time has come, for every connected person (or one). Returns how many."""
     if not configured():
         return 0
+    # Ask Notion first: the database is only touched (lock, posted list, picture) when a card is due.
+    now = datetime.now(timezone.utc)
+    due = []
+    for profile in profiles.all_profiles():
+        ids = profile.get("notion") or {}
+        if (slug and profile["slug"] != slug) or not (profile.get("linkedin") or {}).get("token") or not ids.get("drafts_db"):
+            continue
+        pages = [p for p in approvals._query(ids["drafts_db"], {"property": "Status", "select": {"equals": "Scheduled"}})
+                 if _when(p) and _when(p) <= now]
+        if pages:
+            due.append((profile, pages))
+    if not due:
+        return 0
     lock = store.acquire("linkedin", 280)
     if not lock:
         return 0
     done = 0
     try:
-        for profile in profiles.all_profiles():
-            ids = profile.get("notion") or {}
-            if (slug and profile["slug"] != slug) or not (profile.get("linkedin") or {}).get("token") or not ids.get("drafts_db"):
-                continue
+        for profile, pages in due:
+            ids = profile["notion"]
             name = profile.get("name") or profile["slug"]
             posted_path = profiles.folder(profile["slug"]) / POSTED_FILE
+            store.ensure(posted_path)
             posted = json.loads(posted_path.read_text()) if posted_path.exists() else {}
-            now = datetime.now(timezone.utc)
-            for page in approvals._query(ids["drafts_db"], {"property": "Status", "select": {"equals": "Scheduled"}}):
+            for page in pages:
                 when = _when(page)
-                if not when or when > now:
-                    continue
                 title = approvals._prop_text(page, "Name")[:60]
                 url = posted.get(page["id"])
                 if not url:
@@ -272,6 +282,7 @@ def tick(log: Callable[[str], None] = print) -> Dict[str, Any]:
     """For the timer: schedule newly approved cards, then post what's due, for every connected person."""
     lines: List[str] = []
     out = lambda s: (lines.append(s), log(s))
+    store.pull_matching(r"^profiles/[^/]+/profile\.json$")  # all it needs from the database unless a card is due
     for profile in profiles.all_profiles():
         if (profile.get("linkedin") or {}).get("token") and (profile.get("notion") or {}).get("drafts_db"):
             try:

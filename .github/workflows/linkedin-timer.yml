@@ -1,11 +1,10 @@
-# Once a day: post the Scheduled Notion cards whose time has come on the person's LinkedIn
+# Every 10 minutes: post the Scheduled Notion cards whose time has come on the person's LinkedIn
 # (Vercel's free plan only runs its own timer once a day). GitHub may start a run a few minutes late.
-# 14:30 UTC is 6:30 PT in winter and 7:30 PT in summer, inside Zoya's 6:00-8:30 PT window.
-# Once a day (not every 10 minutes) so the Neon database can sleep and stay inside its free quota.
+# A run with nothing due reads only the people's profile rows from the database (see linkedin.tick).
 name: LinkedIn timer
 on:
   schedule:
-    - cron: "30 14 * * *"
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 jobs:
   tick:
