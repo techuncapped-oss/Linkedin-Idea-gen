@@ -198,7 +198,7 @@ def _picture(profile: Dict[str, Any], page: Dict[str, Any]) -> Optional[tuple]:
     """(bytes, alt text) of the card's newest picture, or None."""
     folder = approvals._folder(profile, page)
     meta = approvals._meta(folder)
-    if meta.get("status") != "ready" or not meta.get("file") or not store.ensure(folder / meta["file"]):
+    if meta.get("status") != "ready" or not meta.get("file") or not approvals.ensure_picture(folder / meta["file"]):
         return None
     alt = ""
     spec = folder / f"v{meta.get('version', 1)}.json"

@@ -16,9 +16,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
+from urllib.parse import urlparse
+
 import httpx
 
-from linkedin_idea_generator import design, niche as niche_mod, pillars, profiles
+from linkedin_idea_generator import design, niche as niche_mod, pillars, profiles, store
 from linkedin_idea_generator.config import settings
 from linkedin_idea_generator.notion import (
     API, APPROVED, IN_PROGRESS, ON_CARD, REDESIGN, REVIEW, SOURCE_PLATFORMS, STATUSES, VERSION, VIEWS_VERSION, VISUAL,
@@ -203,6 +205,25 @@ def _upload(path: Path) -> str:
     return fid
 
 
+def ensure_picture(path: Path) -> bool:
+    """Put a card's picture (visuals/<page id>/vN.png or .gif) on this disk: from storage while it's being made, else
+    from the Notion card, where the finished one lives. False if neither has it in that format."""
+    if store.ensure(path):
+        return True
+    for b in _children(path.parent.name):
+        if b["type"] != "image":
+            continue
+        url = (b["image"].get(b["image"]["type"]) or {}).get("url", "")
+        if Path(urlparse(url).path).suffix.lower() != path.suffix:
+            return False
+        r = httpx.get(url, timeout=60, follow_redirects=True)
+        r.raise_for_status()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(r.content)
+        return True
+    return False
+
+
 def _replace_visual(page_id: str, new_blocks: List[dict]) -> None:
     """Swap whatever sits under the page's "Visual" heading (up to the next heading) for new_blocks."""
     blocks = _children(page_id)
@@ -262,7 +283,8 @@ def begin_visual(profile: Dict[str, Any], page: Dict[str, Any], log: Callable[[s
     previous, prev_png = None, ""
     if redesign and version > 1 and (folder / f"v{version - 1}.json").exists():
         previous = json.loads((folder / f"v{version - 1}.json").read_text())["design"]
-        prev_png = str(folder / f"v{version - 1}.png")
+        if ensure_picture(folder / f"v{version - 1}.png"):
+            prev_png = str(folder / f"v{version - 1}.png")
     return {"profile": slug, "page_id": page["id"], "redesign": redesign, "history": meta.get("history", []),
             "design": {"slug": slug, "idea": idea, "fmt": fmt, "folder": str(folder), "version": version, "previous": previous,
                        "feedback": feedback, "previous_png": prev_png, "stage": "design"}}
@@ -288,6 +310,7 @@ def visual_step(state: Dict[str, Any], log: Callable[[str], None]) -> Dict[str, 
     _req("PATCH", f"/pages/{state['page_id']}", {"properties": props})
     _save_meta(folder, status="ready", version=version, file=main.name, png=d["out"]["png"], ready_at=datetime.now().isoformat(timespec="seconds"),
                history=state["history"] + [{"version": version, "feedback": feedback, "at": stamp}])
+    store.forget([p for p in folder.iterdir() if p.suffix in (".png", ".gif", ".html")])  # it's on the card now
     log(f"Done: the {'GIF' if fmt == 'GIF' else 'picture'} is on the card, which is now in \"{REVIEW}\".")
     return {**state, "done": True}
 

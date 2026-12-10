@@ -67,6 +67,18 @@ def _lazy(rel: str) -> bool:
     return ("visuals" in parts and rel.endswith((".png", ".gif", ".html"))) or "raw" in parts or parts[-1] == "posts.json"
 
 
+def _keep(rel: str) -> bool:
+    """Only what can't be got back: not a finished picture (it's on the Notion card; kept only while it's being made),
+    the old pieces/ pictures, the original brand documents (brand/*.md holds what the app reads) or Finder files."""
+    parts = rel.split("/")
+    if parts[-1] == ".DS_Store" or parts[0] == "test" or "pieces" in parts or parts[-2:-1] == ["source"]:
+        return False
+    if "visuals" in parts and rel.endswith((".png", ".gif", ".html")):
+        meta = (DATA / rel).parent / "meta.json"
+        return not (meta.exists() and '"status": "ready"' in meta.read_text())
+    return True
+
+
 def _write(rel: str, data: bytes, version: str) -> None:
     path = DATA / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,8 +127,8 @@ def push() -> None:
             if not f.is_file():
                 continue
             rel = f.relative_to(DATA).as_posix()
-            if rel.startswith("profiles/_"):
-                continue  # a board the Notion check only looked at, not a person to keep
+            if rel.startswith("profiles/_") or not _keep(rel):
+                continue  # profiles/_*: a board the Notion check only looked at, not a person to keep
             st = f.stat()
             stat = (st.st_mtime_ns, st.st_size)
             if _stats.get(rel) == stat:
@@ -142,6 +154,18 @@ def remove(path: Path) -> None:
         _sql("DELETE FROM app_files WHERE path = %s", (rel,), fetch=False)
         for d in (_versions, _stats, _remote):
             d.pop(rel, None)
+
+
+def forget(paths: List[Path]) -> None:
+    """Stop keeping these files in storage (they stay on this disk)."""
+    if not enabled():
+        return
+    with _lock:
+        rels = [_rel(p) for p in paths]
+        _sql("DELETE FROM app_files WHERE path = ANY(%s)", (rels,), fetch=False)
+        for d in (_versions, _remote):
+            for rel in rels:
+                d.pop(rel, None)
 
 
 def remove_folder(folder: Path) -> None:

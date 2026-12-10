@@ -347,7 +347,11 @@ def visual_file(slug: str, folder: str, name: str, download: int = 0):
     if not re.fullmatch(r"[a-z0-9-]{1,40}", slug) or not re.fullmatch(r"[0-9a-f]{32}", folder) or not re.fullmatch(r"v\d{1,3}\.(png|gif)", name):
         raise HTTPException(404, "Not found")
     path = profiles.PROFILES / slug / "visuals" / folder / name
-    if not store.ensure(path):
+    try:
+        found = approvals.ensure_picture(path)
+    except Exception:
+        found = False
+    if not found:
         raise HTTPException(404, "Not found")
     return FileResponse(path, media_type="image/gif" if name.endswith(".gif") else "image/png",
                         filename=f"{slug}-{folder[:6]}-{name}" if download else None)
