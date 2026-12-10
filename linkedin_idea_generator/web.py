@@ -76,7 +76,7 @@ async def guard(request: Request, call_next):
             store.pull()
         except Exception:
             traceback.print_exc()
-            return JSONResponse({"detail": "Could not reach the Redis storage. Try again in a moment."}, 503)
+            return JSONResponse({"detail": "Could not reach the database. Try again in a moment."}, 503)
     response = await call_next(request)
     if store.enabled():
         try:
@@ -100,7 +100,7 @@ _li_tick = {"at": 0.0, "out": None}
 
 @app.api_route("/api/linkedin/tick", methods=["GET", "POST"])
 def linkedin_tick():
-    """The timer (every few minutes): schedule approved cards and post the due ones on LinkedIn, for connected people."""
+    """The timer (once a day): schedule approved cards and post the due ones on LinkedIn, for connected people."""
     if time.time() - _li_tick["at"] < 60:  # called more often than this does nothing new
         return _li_tick["out"]
     _li_tick["at"] = time.time()

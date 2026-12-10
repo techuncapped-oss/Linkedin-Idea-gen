@@ -1,12 +1,13 @@
 """
-Keeps data/ in Neon Postgres when the app runs on Vercel, whose disk is temporary (only /tmp, wiped between starts).
+Keeps data/ in Postgres (Supabase's free plan; any Postgres works) when the app runs on Vercel, whose disk is temporary (only /tmp, wiped between starts).
 
 Every file under data/ is one row of app_files (see prisma/schema.prisma) with a version that changes on every
 write, so a server only downloads what another server changed. pull() before a request, push() after it. Pictures,
 raw scrapes and run posts are only downloaded when something asks for them (ensure). Also a lock (app_locks) so two
 servers don't do the same slow work.
 
-Used on Vercel when DATABASE_URL is set. On your computer the files just stay on disk (set STORE_SYNC=1 to use the
+Used on Vercel when APP_DATABASE_URL (or DATABASE_URL) is set; APP_DATABASE_URL wins, so it can point somewhere new while
+the Vercel Neon integration still sets DATABASE_URL. The tables are made on first connect. On your computer the files just stay on disk (set STORE_SYNC=1 to use the
 database there too). Upload your computer's data/ once with:  python -m linkedin_idea_generator.store upload
 """
 import os
@@ -19,7 +20,10 @@ from typing import Dict, List, Optional, Tuple
 
 from linkedin_idea_generator.config import DATA
 
-DB_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL", "")
+DB_URL = os.getenv("APP_DATABASE_URL") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL", "")
+TABLES = ("CREATE TABLE IF NOT EXISTS app_files (path text PRIMARY KEY, data bytea NOT NULL, version text NOT NULL, "
+          "updated_at timestamp(3) NOT NULL DEFAULT now()); "
+          "CREATE TABLE IF NOT EXISTS app_locks (name text PRIMARY KEY, token text NOT NULL, expires_at timestamp(3) NOT NULL)")
 MAX_BYTES = 20_000_000
 
 _lock = threading.RLock()
@@ -44,6 +48,7 @@ def _sql(query: str, params: tuple = (), fetch: bool = True) -> list:
             try:
                 if _conn is None or _conn.closed:
                     _conn = psycopg.connect(DB_URL, autocommit=True, prepare_threshold=None, connect_timeout=15)
+                    _conn.execute(TABLES)
                 cur = _conn.execute(query, params)
                 return cur.fetchall() if fetch and cur.description else []
             except psycopg.OperationalError:
@@ -184,7 +189,7 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["upload"]:
         sys.exit("Usage: python -m linkedin_idea_generator.store upload")
     if not DB_URL:
-        sys.exit("Set DATABASE_URL (the Neon connection string) in .env first")
+        sys.exit("Set APP_DATABASE_URL (the Postgres connection string) in .env first")
     os.environ["STORE_SYNC"] = "1"
     push()
     print(f"Uploaded {len(_versions)} files from {DATA}")

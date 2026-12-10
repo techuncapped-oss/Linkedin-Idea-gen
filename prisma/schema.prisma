@@ -1,4 +1,4 @@
-// Tables for the LinkedIn Idea Generator, in Neon Postgres.
+// Tables for the LinkedIn Idea Generator, in Postgres (Supabase). store.py also makes them on first connect.
 // Create or update them with:  npx prisma@6.16.2 db push --schema prisma/schema.prisma
 // (reads DATABASE_URL from .env). The Python app reads and writes them with psycopg (linkedin_idea_generator/store.py).
 

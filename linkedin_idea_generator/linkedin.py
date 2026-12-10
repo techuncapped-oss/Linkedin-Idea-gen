@@ -2,7 +2,7 @@
 Posts Scheduled cards on the person's own LinkedIn at their time.
 
 LinkedIn's API can't make drafts or scheduled posts (a new post must be PUBLISHED), so the app keeps the schedule
-itself: a timer calls /api/linkedin/tick every few minutes and every card whose time has come is posted, text plus
+itself: a timer calls /api/linkedin/tick once a day and every card whose time has come is posted, text plus
 its picture or GIF, then moved to Published with the post's link.
 
 Setup, once:
@@ -31,7 +31,7 @@ APP_URL = os.getenv("APP_URL") or ("https://linkedin-idea-gen.vercel.app" if os.
 REDIRECT = APP_URL.rstrip("/") + "/linkedin/callback"
 SCOPES = "openid profile w_member_social"
 API = "https://api.linkedin.com"
-LATE_LIMIT = timedelta(hours=3)  # a card found later than this (timer was down) goes back to Approved for a new slot
+LATE_LIMIT = timedelta(hours=25)  # a card found later than this (timer was down) goes back to Approved for a new slot; the timer runs once a day
 POSTED_FILE = "linkedin_posts.json"
 _version: Dict[str, str] = {}
 
