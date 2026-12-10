@@ -24,7 +24,10 @@ from linkedin_idea_generator.config import DATA
 DB_URL = os.getenv("APP_DATABASE_URL") or os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL", "")
 TABLES = ("CREATE TABLE IF NOT EXISTS app_files (path text PRIMARY KEY, data bytea NOT NULL, version text NOT NULL, "
           "updated_at timestamp(3) NOT NULL DEFAULT now()); "
-          "CREATE TABLE IF NOT EXISTS app_locks (name text PRIMARY KEY, token text NOT NULL, expires_at timestamp(3) NOT NULL)")
+          "CREATE TABLE IF NOT EXISTS app_locks (name text PRIMARY KEY, token text NOT NULL, expires_at timestamp(3) NOT NULL); "
+          # Supabase also serves public tables on its web API; with row security on and no policies, only the app's
+          # own connection (the owner) can read them.
+          "ALTER TABLE app_files ENABLE ROW LEVEL SECURITY; ALTER TABLE app_locks ENABLE ROW LEVEL SECURITY")
 MAX_BYTES = 20_000_000
 
 _lock = threading.RLock()
