@@ -6,7 +6,6 @@ google-auth
 requests
 fastapi
 uvicorn
-playwright
 pillow
 psycopg[binary]==3.2.10
 websockets==13.1

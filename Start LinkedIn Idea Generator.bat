@@ -10,7 +10,7 @@ if not exist ".venv\Scripts\python.exe" (
         exit /b 1
     )
 )
-.venv\Scripts\pip install -q -r requirements.txt || (
+.venv\Scripts\pip install -q -r requirements-local.txt || (
     echo Installing the app's parts failed. Check the internet connection.
     pause
     exit /b 1

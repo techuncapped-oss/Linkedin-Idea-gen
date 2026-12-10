@@ -9,7 +9,7 @@ if [ ! -x .venv/bin/python ]; then
   echo "First-time setup (1-2 minutes)…"
   python3 -m venv .venv || { echo "Setup failed. Is Python 3 installed?"; read -r; exit 1; }
 fi
-./.venv/bin/pip install -q -r requirements.txt || { echo "Installing the app's parts failed. Check the internet connection."; read -r; exit 1; }
+./.venv/bin/pip install -q -r requirements-local.txt || { echo "Installing the app's parts failed. Check the internet connection."; read -r; exit 1; }
 # pictures are drawn with Google Chrome; without it, download a private copy of Chromium once
 if [ ! -d "/Applications/Google Chrome.app" ] && [ ! -d "$HOME/Library/Caches/ms-playwright" ]; then ./.venv/bin/python -m playwright install chromium; fi
 echo "LinkedIn Idea Generator is running at $URL"

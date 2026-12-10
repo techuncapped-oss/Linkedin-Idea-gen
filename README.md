@@ -89,7 +89,7 @@ The generator never publishes anything; it fills the Drafts board for a human to
 ## Setup
 
 ```bash
-python3 -m venv .venv && ./.venv/bin/pip install -r requirements.txt
+python3 -m venv .venv && ./.venv/bin/pip install -r requirements-local.txt
 cp .env.example .env   # fill in the keys
 ```
 

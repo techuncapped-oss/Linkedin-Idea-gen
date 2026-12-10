@@ -9,6 +9,7 @@ on:
 jobs:
   tick:
     runs-on: ubuntu-latest
-    timeout-minutes: 6
+    timeout-minutes: 12
     steps:
-      - run: curl -fsS --max-time 300 https://linkedin-idea-gen.vercel.app/api/linkedin/tick
+      # A Vercel server that was asleep can fail its first request while it starts; the retry finds it awake.
+      - run: curl -fsS --max-time 300 --retry 2 --retry-delay 20 --retry-all-errors https://linkedin-idea-gen.vercel.app/api/linkedin/tick

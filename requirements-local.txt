@@ -1,0 +1,4 @@
+# On a computer: the app's packages plus Playwright, which draws pictures in Chrome there.
+# Vercel installs only requirements.txt (it draws through the hosted browser), which keeps its cold starts short.
+-r requirements.txt
+playwright
